@@ -51,8 +51,8 @@ export class EventRouter {
       case 'session.idle':
         await this.handleSessionIdle(event);
         break;
-      case 'permission.updated':
-        await this.handlePermissionUpdated(event);
+      case 'permission.asked':
+        await this.handlePermissionAsked(event);
         break;
       case 'todo.updated':
         await this.handleTodoUpdated(event);
@@ -198,16 +198,16 @@ export class EventRouter {
     this.idleDebounceTimers.set(sessionID, timer);
   }
 
-  private async handlePermissionUpdated(event: OpenCodeEvent): Promise<void> {
+  private async handlePermissionAsked(event: OpenCodeEvent): Promise<void> {
     if (!getConfig().notifications.permission) return;
 
     const perm = event.properties as {
       sessionID: string;
       id: string;
-      title: string;
+      permission: string;
       metadata: Record<string, unknown>;
     };
-    await this.telegram.sendPermissionRequest(perm.sessionID, perm.id, perm.title, perm.metadata);
+    await this.telegram.sendPermissionRequest(perm.sessionID, perm.id, perm.permission, perm.metadata);
   }
 
   private async handleTodoUpdated(event: OpenCodeEvent): Promise<void> {

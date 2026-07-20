@@ -79,12 +79,12 @@ export interface SessionIdleEvent extends OpenCodeEvent {
   };
 }
 
-export interface PermissionUpdatedEvent extends OpenCodeEvent {
-  type: 'permission.updated';
+export interface PermissionAskedEvent extends OpenCodeEvent {
+  type: 'permission.asked';
   properties: {
     sessionID: string;
     id: string;
-    title: string;
+    permission: string;
     metadata: Record<string, unknown>;
   };
 }

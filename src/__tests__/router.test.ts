@@ -1,3 +1,31 @@
+/**
+ * @spec-handoff
+ * @interface EventRouter.handleEvent(event: PermissionAskedEvent): Promise<void>
+ * @behavior
+ *   - Routes `event.type === 'permission.asked'` (NOT the non-existent
+ *     'permission.updated') to the permission handler.
+ *   - Reads `event.properties.permission` (string, e.g. 'bash', 'edit',
+ *     'webfetch') — NOT `event.properties.title`, which does not exist on
+ *     the real anomalyco/opencode `permission.asked` payload.
+ *   - Forwards to `telegram.sendPermissionRequest(sessionID, id, permission, metadata)`
+ *     — 3rd param renamed `title` -> `permission`.
+ * @edge-cases
+ *   - `OPENCODE_TELEGRAM_NOTIFY_PERMISSION=false` -> sendPermissionRequest not called.
+ * @see ../router.ts, ../types.ts (PermissionAskedEvent), ../telegram.ts
+ *
+ * Why arg-value assertions matter here (not just call-count): the original
+ * bug was a silent field-mapping failure — `event.properties.title` doesn't
+ * exist on `permission.asked` events, so it evaluates to `undefined` at
+ * runtime. A test that only asserts `toHaveBeenCalledTimes(1)` would still
+ * pass even if `sendPermissionRequest` were invoked with `undefined` in the
+ * permission slot, because a wrong-but-defined event-type routing case was
+ * never the actual defect — the switch statement itself was the defect
+ * (falling to `default`, calling nothing at all). Once the event-type is
+ * fixed but the field name is not, a count-only test would go green while
+ * users still see broken/blank permission messages in Telegram. Asserting
+ * the exact argument tuple with `toHaveBeenCalledWith(...)` is the only way
+ * this regression class gets caught.
+ */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { EventRouter } from '../router.js';
 import { clearConfigCache } from '../config.js';
@@ -5,11 +33,11 @@ import type { TelegramBridge } from '../telegram.js';
 
 function makePermissionEvent() {
   return {
-    type: 'permission.updated',
+    type: 'permission.asked',
     properties: {
       sessionID: 's1',
       id: 'p1',
-      title: 'Run command',
+      permission: 'bash',
       metadata: {},
     },
   };
@@ -48,6 +76,9 @@ describe('EventRouter permission notification toggle', () => {
     clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
 
     expect(sendPermissionRequest).toHaveBeenCalledTimes(1);
+    // Value assertion, not just count: proves the 'permission' field is read
+    // (not the non-existent 'title' field) and forwarded as the 3rd arg.
+    expect(sendPermissionRequest).toHaveBeenCalledWith('s1', 'p1', 'bash', {});
   });
 });
 

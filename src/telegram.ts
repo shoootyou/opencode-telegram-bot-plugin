@@ -282,7 +282,7 @@ export class TelegramBridge {
   async sendPermissionRequest(
     sessionID: string,
     permissionID: string,
-    title: string,
+    permission: string,
     metadata: Record<string, unknown>
   ): Promise<void> {
     const config = getConfig();
@@ -292,7 +292,7 @@ export class TelegramBridge {
     ];
 
     lines.push(`<i>${t('permission.action', lang)}:</i>`);
-    lines.push(`  ${escapeHtml(title)}`);
+    lines.push(`  ${escapeHtml(permission)}`);
 
     if (metadata['command']) {
       lines.push(`<i>${t('permission.command', lang)}:</i>`);
