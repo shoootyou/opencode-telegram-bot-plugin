@@ -39,11 +39,9 @@
     "url": "https://github.com/jshsakura/opencode-telegram-bot-plugin"
   },
   "homepage": "https://github.com/jshsakura/opencode-telegram-bot-plugin#readme",
-  "dependencies": {
-    "@opencode-ai/plugin": "^1.1.65",
-    "@opencode-ai/sdk": "^1.1.65"
-  },
   "devDependencies": {
+    "@opencode-ai/plugin": "^1.1.65",
+    "@opencode-ai/sdk": "^1.1.65",
     "@types/node": "^22.13.9",
     "@vitest/coverage-v8": "^4.1.0",
     "typescript": "^5.8.2",

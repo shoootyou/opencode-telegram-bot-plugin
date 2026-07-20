@@ -81,12 +81,43 @@ opencode
 | `OPENCODE_TELEGRAM_LANGUAGE` | Language for notifications (`ko` or `en`) | `ko` |
 | `OPENCODE_TELEGRAM_NOTIFY_SESSION` | Session idle notifications | `true` |
 | `OPENCODE_TELEGRAM_NOTIFY_PERMISSION` | Permission request notifications | `true` |
-| `OPENCODE_TELEGRAM_NOTIFY_TODO` | Todo completion notifications | `true` |
-| `OPENCODE_TELEGRAM_NOTIFY_SUBTASK` | Subtask start notifications | `true` |
+| `OPENCODE_TELEGRAM_NOTIFY_TODO` | Todo completion notifications | `false` |
+| `OPENCODE_TELEGRAM_NOTIFY_SUBTASK` | Subtask start notifications | `false` |
 | `OPENCODE_TELEGRAM_NOTIFY_ERROR` | Error notifications | `true` |
-| `OPENCODE_TELEGRAM_NOTIFY_FILE_LIST` | Expandable file list in session summary | `true` |
+| `OPENCODE_TELEGRAM_NOTIFY_FILE_LIST` | Expandable file list in session summary | `false` |
+| `OPENCODE_TELEGRAM_IDLE_MIN_BUSY_MS` | Minimum busy time (ms) before an idle notification is sent | `60000` (1 min) |
 | `OPENCODE_TELEGRAM_DEDUP_ENABLED` | Enable duplicate notification filtering | `true` |
 | `OPENCODE_TELEGRAM_DEDUP_TTL_MS` | Deduplication TTL in milliseconds | `300000` (5 min) |
+| `OPENCODE_TELEGRAM_RATE_LIMIT_ENABLED` | Enable minimum-interval rate limiting between notifications | `true` |
+| `OPENCODE_TELEGRAM_RATE_LIMIT_INTERVAL_MS` | Minimum interval (ms) between notifications | `5000` |
+| `OPENCODE_TELEGRAM_MESSAGE_MAX_LENGTH` | Max message length before truncation | `900` |
+| `OPENCODE_TELEGRAM_MESSAGE_TRUNCATE_SUFFIX` | Suffix appended to truncated messages | `...` |
+| `OPENCODE_TELEGRAM_MESSAGE_COMPACT_WHITESPACE` | Collapse repeated whitespace in messages | `true` |
+| `OPENCODE_TELEGRAM_BATCH_ENABLED` | Batch notifications within an interval instead of sending individually | `true` |
+| `OPENCODE_TELEGRAM_BATCH_INTERVAL_MS` | Batching window in milliseconds | `5000` |
+| `OPENCODE_TELEGRAM_BATCH_MAX_SIZE` | Max notifications per batch | `10` |
+| `OPENCODE_TELEGRAM_POLLING_ENABLED` | Poll Telegram for callback responses (button taps) | `false` |
+| `OPENCODE_TELEGRAM_ALLOWED_USER_ID` | Telegram user ID allowed to respond to permission buttons | - (unset = fail-open) |
+
+> **`OPENCODE_TELEGRAM_POLLING_ENABLED` must be `true` for inline buttons to work.** Without
+> polling enabled, the plugin only *sends* notifications — it never polls Telegram for callback
+> responses, so tapping Allow / Always / Reject on a permission request does nothing.
+>
+> ```bash
+> export OPENCODE_TELEGRAM_POLLING_ENABLED="true"
+> ```
+
+> **⚠️ `OPENCODE_TELEGRAM_ALLOWED_USER_ID` — set this or anyone in the chat can approve/reject
+> your permission requests.** This allowlists a single numeric Telegram user ID for callback
+> responses (button taps). If it is left unset, the plugin fails open: **any** user with access to
+> the target chat can tap Allow / Always / Reject on your permission prompts, not just you.
+>
+> To get your own numeric Telegram user ID, message [@userinfobot](https://t.me/userinfobot) on
+> Telegram — it replies with your `Id`.
+>
+> ```bash
+> export OPENCODE_TELEGRAM_ALLOWED_USER_ID="your-numeric-user-id"
+> ```
 
 ## Noise Filtering
 
@@ -137,6 +168,14 @@ Prevents duplicate notifications within a time window:
 export OPENCODE_TELEGRAM_DEDUP_ENABLED="true"
 export OPENCODE_TELEGRAM_DEDUP_TTL_MS="600000"   # 10 minutes
 ```
+
+## Accepted Risks
+
+- **Unredacted command/path text in approval messages.** Permission request messages include the
+  literal shell command or file path being requested (HTML-escaped, but not redacted), sent to
+  Telegram's servers as part of the message. This is an accepted risk for **1:1 DM use** — it is
+  **not recommended** to point this plugin's chat ID at a group chat, since anyone in that group
+  would see the unredacted command/path text.
 
 ## Notification Reference
 
