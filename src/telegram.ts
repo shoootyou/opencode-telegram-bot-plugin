@@ -171,6 +171,16 @@ export class TelegramBridge {
 
   private async handleCallbackQuery(update: TelegramUpdate): Promise<void> {
     const cq = update.callback_query!;
+
+    const allowedUserId = getConfig().allowedUserId;
+    if (allowedUserId && (!cq.from || String(cq.from.id) !== allowedUserId)) {
+      await this.apiCall('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: 'You are not authorized to respond to this request',
+      });
+      return;
+    }
+
     const data = cq.data;
     
     if (!this.callbackHandler) {

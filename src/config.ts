@@ -34,6 +34,7 @@ export interface TelegramPluginConfig {
   polling: {
     enabled: boolean;
   };
+  allowedUserId: string | undefined;
 }
 
 const DEFAULT_CONFIG: TelegramPluginConfig = {
@@ -68,6 +69,7 @@ const DEFAULT_CONFIG: TelegramPluginConfig = {
   polling: {
     enabled: false,
   },
+  allowedUserId: undefined,
 };
 
 let cachedConfig: TelegramPluginConfig | null = null;
@@ -137,6 +139,7 @@ export function getConfig(): TelegramPluginConfig {
     polling: {
       enabled: parseBoolean(process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'], DEFAULT_CONFIG.polling.enabled),
     },
+    allowedUserId: process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'],
   };
 
   cachedConfig = config;
