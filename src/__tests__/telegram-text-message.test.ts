@@ -32,11 +32,17 @@
  *     6. Success: `questionCallbackHandler(sessionID, requestID, { type: 'answer', answers:
  *        [answers] })` where `answers` is `[msg.text.trim()]` for single-select or a
  *        comma-split/trim/filter-empty array for `multiple: true`. On success, the entry is
- *        deleted and confirmed via a DIRECT `editMessageText` targeting
- *        `message_id: pending.forceReplyMessageID` — never `optionsMessageID`, never a new
- *        message (D12; case 1 asserts the exact `message_id`, not just "an edit happened").
- *        (case 1, case 2)
- *     7. Error: any throw from `questionCallbackHandler` → plain `sendMessage` reply with
+ *        deleted and confirmed via a NEW `sendMessage` call — `{ chat_id: this.chatId, text:
+ *        \`${originalText}\n\n→ ${summary}\` }`, no `message_id`, no `parse_mode` (plan 177,
+ *        supersedes the old D12 "edit the force-reply message" design: Telegram's Bot API
+ *        structurally rejects `editMessageText` on any message originally sent with
+ *        `reply_markup: { force_reply: true }` — "Bad Request: message can't be edited",
+ *        confirmed via live reproduction. `editMessageText` must NEVER be called anywhere in
+ *        this success path; a file-wide regression guard in `afterEach` asserts this across
+ *        every test in this file, not just the success-path ones). (case 1, case 2)
+ *     7. Error: any throw from `questionCallbackHandler` → `console.error` logs
+ *        `{ sessionID, requestID, error: errMsg }` (never the raw `msg.text`/answers — no chat
+ *        content in logs, plan 177/K4) BEFORE a plain `sendMessage` reply with
  *        `Error: <msg>`.slice(0, 200); entry is DELETED unconditionally (D13, same as the
  *        button path). (case 9)
  * @edge-cases
@@ -57,7 +63,9 @@
  * @see ../telegram.ts (handleTextMessage [to add], handleQuestionCallback, cleanupPendingQuestions),
  *   ../types.ts (TelegramUpdate.message [to add], QuestionCallbackHandler), ../config.ts
  *   (TelegramPluginConfig.question.maxAnswerLength [to add]), plan
- *   .yui-soul/plans/wip/176-telegram-question-reply/e5-text-message-correlation.md
+ *   .yui-soul/plans/wip/176-telegram-question-reply/e5-text-message-correlation.md, plan
+ *   .yui-soul/plans/wip/177-telegram-force-reply-confirm-fix/e1-fix-confirmation-delivery.md
+ *   (sendMessage-not-editMessageText confirmation-delivery fix)
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { TelegramBridge } from '../telegram.js';
@@ -143,6 +151,15 @@ function createApiCallSpy(internals: TelegramBridgeInternals) {
   return vi.spyOn(internals, 'apiCall').mockResolvedValue(undefined);
 }
 
+// Plan 177 file-wide regression guard: every apiCall spy created by any test in this
+// file is tracked here (pushed from createTextMessageBridge, below — kept out of
+// createApiCallSpy itself to avoid a circular type reference between ApiCallSpy and
+// this array's element type) and checked in the global afterEach below, so an
+// accidental reintroduction of the old editMessageText confirmation call (D12's
+// superseded design) is caught immediately regardless of which test path
+// reintroduces it — not just the success-path tests that assert it explicitly inline.
+let apiCallSpies: ApiCallSpy[] = [];
+
 function findApiCallPayload(
   apiCallSpy: ApiCallSpy,
   method: string
@@ -155,6 +172,7 @@ function createTextMessageBridge() {
   const bridge = new TelegramBridge({ botToken: 'test-token', chatId: String(CHAT_ID) });
   const internals = bridge as unknown as TelegramBridgeInternals;
   const apiCallSpy = createApiCallSpy(internals);
+  apiCallSpies.push(apiCallSpy);
   const questionCallbackHandler = vi.fn(
     async (_sessionID: string, _requestID: string, _action: unknown) => {}
   );
@@ -240,16 +258,26 @@ beforeEach(() => {
       delete process.env[key];
     }
   }
+  apiCallSpies = [];
 });
 
 afterEach(() => {
+  // Plan 177 file-wide regression guard (see apiCallSpies declaration above): runs
+  // after EVERY test in this file. handleTextMessage's success-path confirmation is
+  // a sendMessage now — Telegram's Bot API structurally rejects editMessageText on
+  // any message originally sent with reply_markup: { force_reply: true } ("Bad
+  // Request: message can't be edited"). No branch of handleTextMessage should ever
+  // call editMessageText.
+  for (const spy of apiCallSpies) {
+    expect(spy).not.toHaveBeenCalledWith('editMessageText', expect.anything());
+  }
   clearConfigCache();
   restoreEnv();
   vi.restoreAllMocks();
 });
 
 describe('TelegramBridge#handleTextMessage — correlated success paths', () => {
-  it('case 1: valid correlated single-select reply — calls questionCallbackHandler with (sessionID, requestID, {type: "answer", answers: [[text]]}), deletes the entry, and edits the message at pending.forceReplyMessageID (not optionsMessageID) — the concrete D12 assertion', async () => {
+  it('case 1: valid correlated single-select reply — calls questionCallbackHandler with (sessionID, requestID, {type: "answer", answers: [[text]]}), deletes the entry, and confirms via a NEW sendMessage (never editMessageText — plan 177, D12 superseded)', async () => {
     clearConfigCache();
     delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
     // Guard against a shell-exported OPENCODE_TELEGRAM_ALLOWED_USER_ID (e.g. a real
@@ -273,23 +301,31 @@ describe('TelegramBridge#handleTextMessage — correlated success paths', () => 
     });
     expect(internals.pendingQuestions.has(key)).toBe(false);
 
-    const editPayload = findApiCallPayload(apiCallSpy, 'editMessageText');
-    expect(editPayload).toBeDefined();
-    // The D12-critical assertion: the edit MUST target the original force-reply
-    // message, never the stored optionsMessageID (100) and never some other id.
-    expect(editPayload?.['message_id']).toBe(FORCE_REPLY_MESSAGE_ID);
-    expect(editPayload?.['message_id']).not.toBe(100);
-    expect(editPayload?.['chat_id']).toBe(String(CHAT_ID));
+    // Plan 177: the success-path confirmation is a NEW message via sendMessage —
+    // Telegram's Bot API structurally rejects editMessageText on any message
+    // originally sent with reply_markup: { force_reply: true } ("Bad Request:
+    // message can't be edited", confirmed via live reproduction). editMessageText
+    // must NEVER be called in this test (this file's global afterEach also asserts
+    // this across every other test — this inline check pins it specifically to the
+    // success path the old D12 design targeted).
+    expect(findApiCallPayload(apiCallSpy, 'editMessageText')).toBeUndefined();
+
+    const sendPayload = findApiCallPayload(apiCallSpy, 'sendMessage');
+    expect(sendPayload).toBeDefined();
+    expect(sendPayload?.['chat_id']).toBe(String(CHAT_ID));
+    // sendMessage takes no message_id (it's a new message, not an edit) and no
+    // parse_mode (K3 — plain text, matching the old editMessageText call's
+    // unescaped behavior exactly).
+    expect(sendPayload?.['message_id']).toBeUndefined();
+    expect(sendPayload?.['parse_mode']).toBeUndefined();
 
     const expectedOriginalText = ko.question.type_your_answer.replace('N', 'Approach');
-    const text = editPayload?.['text'] as string;
-    expect(text.startsWith(`${expectedOriginalText}\n\n→ `)).toBe(true);
-    expect(text).toContain('my answer');
+    expect(sendPayload?.['text']).toBe(`${expectedOriginalText}\n\n→ my answer`);
   });
 
-  it('case 2: multiple:true reply comma-splits, trims, and filters empty entries into answers: [[...]]', async () => {
+  it('case 2: multiple:true reply comma-splits, trims, and filters empty entries into answers: [[...]], and confirms via sendMessage with the joined "a, b, c" summary', async () => {
     clearConfigCache();
-    const { internals, questionCallbackHandler } = createTextMessageBridge();
+    const { internals, apiCallSpy, questionCallbackHandler } = createTextMessageBridge();
 
     const key = 2;
     internals.pendingQuestions.set(key, makePendingQuestion({ multiple: true }));
@@ -303,6 +339,13 @@ describe('TelegramBridge#handleTextMessage — correlated success paths', () => 
       type: 'answer',
       answers: [['a', 'b', 'c']],
     });
+
+    // Plan 177: the multiple:true confirmation summary is the comma-joined array
+    // ("a, b, c"), delivered via a new sendMessage (never editMessageText).
+    const sendPayload = findApiCallPayload(apiCallSpy, 'sendMessage');
+    expect(sendPayload).toBeDefined();
+    const expectedOriginalText = ko.question.type_your_answer.replace('N', 'Approach');
+    expect(sendPayload?.['text']).toBe(`${expectedOriginalText}\n\n→ a, b, c`);
   });
 });
 
@@ -462,10 +505,11 @@ describe('TelegramBridge#handleTextMessage — D7 length cap (non-silent gate)',
 });
 
 describe('TelegramBridge#handleTextMessage — error handling (D13)', () => {
-  it('case 9: HTTP error thrown by questionCallbackHandler — sends a plain-text error reply and DELETES the pendingQuestions entry unconditionally (D13, same treatment as the button path)', async () => {
+  it('case 9: HTTP error thrown by questionCallbackHandler — logs via console.error (sessionID/requestID/error message only, never the raw answer text) before sending a plain-text error reply, and DELETES the pendingQuestions entry unconditionally (D13, same treatment as the button path)', async () => {
     clearConfigCache();
     const { internals, apiCallSpy, questionCallbackHandler } = createTextMessageBridge();
     questionCallbackHandler.mockRejectedValueOnce(new Error('boom'));
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     const key = 11;
     internals.pendingQuestions.set(key, makePendingQuestion());
@@ -481,9 +525,24 @@ describe('TelegramBridge#handleTextMessage — error handling (D13)', () => {
     expect(sendPayload?.['text']).toContain('boom');
 
     // The error path must NOT edit the force-reply message (that's reserved for the
-    // success confirmation, D12) — it sends a fresh plain message instead.
+    // success confirmation, which is itself now a sendMessage per plan 177) — it
+    // sends a fresh plain message instead.
     const editPayload = findApiCallPayload(apiCallSpy, 'editMessageText');
     expect(editPayload).toBeUndefined();
+
+    // Plan 177 (K4): the catch block must log via console.error before notifying
+    // the user, so this class of failure is visible in container logs going
+    // forward — this exact bug was invisible in production logs prior to this fix
+    // (Sui's finding #4, debug session 20260721-161517-igxgoq-force-reply-edit-fails).
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+
+    // Content-leak guard: the logged payload must never contain the raw answer
+    // text ('my answer') or any other chat content — only sessionID/requestID/the
+    // error message are permitted in this log line.
+    const serializedLog = JSON.stringify(consoleErrorSpy.mock.calls);
+    expect(serializedLog).not.toContain('my answer');
+
+    consoleErrorSpy.mockRestore();
   });
 });
 
