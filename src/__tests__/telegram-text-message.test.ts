@@ -209,6 +209,13 @@ describe('TelegramBridge#handleTextMessage — correlated success paths', () => 
   it('case 1: valid correlated single-select reply — calls questionCallbackHandler with (sessionID, requestID, {type: "answer", answers: [[text]]}), deletes the entry, and edits the message at pending.forceReplyMessageID (not optionsMessageID) — the concrete D12 assertion', async () => {
     clearConfigCache();
     delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
+    // Guard against a shell-exported OPENCODE_TELEGRAM_ALLOWED_USER_ID (e.g. a real
+    // bot's config sourced into the dev shell) leaking into this — the very first
+    // test in the file, which runs before afterEach has ever fired. The scenario
+    // under test is "no allowlist configured", so any real shell value (which won't
+    // match the from.id: 111111 fixture) would make D10 reject and fail this test
+    // for reasons unrelated to what it's actually verifying.
+    delete process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'];
     const { internals, apiCallSpy, questionCallbackHandler } = createTextMessageBridge();
 
     const key = 1;
