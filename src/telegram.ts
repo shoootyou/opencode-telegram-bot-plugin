@@ -347,23 +347,57 @@ export class TelegramBridge {
     }
 
     if (action === 'custom') {
+      // E6 audit round 1 (MEDIUM/Sho, finding #11): unlike the option-select/
+      // reject branches (which route through questionCallbackHandler inside
+      // resolveQuestionAction), this branch never called questionCallbackHandler
+      // at all — it only opens the force_reply prompt that a LATER
+      // handleTextMessage correlation will eventually call it from. Without this
+      // guard, a bridge with no questionCallbackHandler registered (e.g. only
+      // onPermissionCallback was wired) would still ack 'OK' and open the
+      // prompt — a false "success" that no answer could ever actually resolve.
+      if (!this.questionCallbackHandler) {
+        await this.apiCall('answerCallbackQuery', {
+          callback_query_id: cq.id,
+          text: 'No handler available',
+        });
+        return;
+      }
+
       // Neither calls questionCallbackHandler nor deletes the pending entry —
       // this is a UI-only trigger that opens a force_reply prompt; the entry
       // is mutated in place (forceReplyMessageID) so it stays discoverable
-      // for E5's free-text correlation.
-      await this.apiCall('answerCallbackQuery', {
-        callback_query_id: cq.id,
-        text: 'OK',
-      });
+      // for E5's free-text correlation. The prompt send is the critical
+      // action here (mirrors questionCallbackHandler in resolveQuestionAction)
+      // so it runs before the success ack — a single answerCallbackQuery call
+      // per path (success OR error), never both, matching Telegram's
+      // answer-once semantics.
+      try {
+        const response = await this.apiCall<{ message_id: number }>('sendMessage', {
+          chat_id: this.chatId,
+          text: t('question.type_your_answer', lang).replace('N', escapeHtml(pending.header)),
+          parse_mode: 'HTML',
+          reply_markup: { force_reply: true, selective: true },
+        });
 
-      const response = await this.apiCall<{ message_id: number }>('sendMessage', {
-        chat_id: this.chatId,
-        text: t('question.type_your_answer', lang).replace('N', pending.header),
-        parse_mode: 'HTML',
-        reply_markup: { force_reply: true, selective: true },
-      });
+        pending.forceReplyMessageID = response.message_id;
 
-      pending.forceReplyMessageID = response.message_id;
+        await this.apiCall('answerCallbackQuery', {
+          callback_query_id: cq.id,
+          text: 'OK',
+        });
+      } catch (err) {
+        // E6 audit round 1 (MEDIUM/Sho, finding #9): a failure here is a
+        // UI-only infra hiccup on the custom trigger, not a failure of the
+        // sensitive questionCallbackHandler action itself — unlike D13's
+        // unconditional delete for resolveQuestionAction, the entry is
+        // retained so the sibling option/skip buttons on the same message
+        // keep working.
+        const msg = err instanceof Error ? err.message : 'Unknown error';
+        await this.apiCall('answerCallbackQuery', {
+          callback_query_id: cq.id,
+          text: `Error: ${msg}`.slice(0, 200),
+        });
+      }
       return;
     }
 
