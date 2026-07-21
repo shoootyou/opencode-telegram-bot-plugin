@@ -21,6 +21,13 @@ export interface TelegramUpdate {
       text?: string;
     };
   };
+  message?: {
+    message_id: number;
+    chat: { id: number };
+    text?: string;
+    from?: { id: number };
+    reply_to_message?: { message_id: number };
+  };
 }
 
 export interface TelegramApiResponse<T> {

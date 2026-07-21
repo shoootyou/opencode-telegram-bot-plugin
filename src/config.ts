@@ -36,6 +36,9 @@ export interface TelegramPluginConfig {
     enabled: boolean;
   };
   allowedUserId: string | undefined;
+  question: {
+    maxAnswerLength: number;
+  };
 }
 
 const DEFAULT_CONFIG: TelegramPluginConfig = {
@@ -72,6 +75,9 @@ const DEFAULT_CONFIG: TelegramPluginConfig = {
     enabled: false,
   },
   allowedUserId: undefined,
+  question: {
+    maxAnswerLength: 2000,
+  },
 };
 
 let cachedConfig: TelegramPluginConfig | null = null;
@@ -143,6 +149,9 @@ export function getConfig(): TelegramPluginConfig {
       enabled: parseBoolean(process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'], DEFAULT_CONFIG.polling.enabled),
     },
     allowedUserId: process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'],
+    question: {
+      maxAnswerLength: parseNumber(process.env['OPENCODE_TELEGRAM_QUESTION_MAX_ANSWER_LENGTH'], DEFAULT_CONFIG.question.maxAnswerLength),
+    },
   };
 
   cachedConfig = config;

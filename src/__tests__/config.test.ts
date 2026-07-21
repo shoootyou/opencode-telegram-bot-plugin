@@ -335,4 +335,33 @@ describe('config', () => {
       expect(config.batch.maxBatchSize).toBe(10);
     });
   });
+
+  // [NEW, plan 176 step E5] question.maxAnswerLength — the D7 length cap consumed by
+  // TelegramBridge#handleTextMessage. `question` is a top-level sibling of
+  // notifications/dedup/etc. on TelegramPluginConfig, not nested under `notifications`.
+  describe('question config', () => {
+    it('should return default question.maxAnswerLength as 2000', () => {
+      delete process.env['OPENCODE_TELEGRAM_QUESTION_MAX_ANSWER_LENGTH'];
+      const config = getConfig();
+      expect(config.question.maxAnswerLength).toBe(2000);
+    });
+
+    it('should parse question.maxAnswerLength from env', () => {
+      process.env['OPENCODE_TELEGRAM_QUESTION_MAX_ANSWER_LENGTH'] = '500';
+      const config = getConfig();
+      expect(config.question.maxAnswerLength).toBe(500);
+    });
+
+    it('should fallback to default question.maxAnswerLength for an invalid (non-numeric) value', () => {
+      process.env['OPENCODE_TELEGRAM_QUESTION_MAX_ANSWER_LENGTH'] = 'not-a-number';
+      const config = getConfig();
+      expect(config.question.maxAnswerLength).toBe(2000);
+    });
+
+    it('should fallback to default question.maxAnswerLength for a non-positive value (reuses parseNumber, same as message.maxLength)', () => {
+      process.env['OPENCODE_TELEGRAM_QUESTION_MAX_ANSWER_LENGTH'] = '0';
+      const config = getConfig();
+      expect(config.question.maxAnswerLength).toBe(2000);
+    });
+  });
 });

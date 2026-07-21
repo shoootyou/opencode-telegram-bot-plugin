@@ -82,6 +82,16 @@ export class TelegramBridge {
       return;
     }
 
+    // D10: the free-text question-reply channel (force_reply prompt +
+    // handleTextMessage correlation) is fail-closed without an allowlist —
+    // warn explicitly so this isn't silently invisible. The button-based
+    // question flow still works fine in this state; this warning must not
+    // read as "questions are broken" (they aren't) but as "one specific
+    // reply channel is off".
+    if (!config.allowedUserId) {
+      console.warn('[opencode-telegram-bot] OPENCODE_TELEGRAM_ALLOWED_USER_ID is not set — the free-text question-reply channel (replying to a "✍️ Respuesta propia" prompt) is disabled. Button-based question answers still work. Set OPENCODE_TELEGRAM_ALLOWED_USER_ID to enable free-text replies.');
+    }
+
     this.polling = true;
     this.isPollingOwner = this.acquirePollLock();
 
@@ -161,10 +171,20 @@ export class TelegramBridge {
     
     while (this.polling) {
       try {
+        // D10 fail-closed gate: 'message' updates (the free-text answer
+        // channel) are only requested from Telegram when an allowlist is
+        // configured. Recomputed every iteration (not cached at start()) so
+        // a config change mid-run is honored, matching every other
+        // getConfig() read in this file.
+        const allowedUpdates: string[] = ['callback_query'];
+        if (getConfig().allowedUserId) {
+          allowedUpdates.push('message');
+        }
+
         const updates = await this.apiCall<TelegramUpdate[]>('getUpdates', {
           offset: this.pollOffset,
           timeout: 30,
-          allowed_updates: ['callback_query'],
+          allowed_updates: allowedUpdates,
         });
         
         backoff = INITIAL_BACKOFF_MS;
@@ -173,6 +193,8 @@ export class TelegramBridge {
           this.pollOffset = update.update_id + 1;
           if (update.callback_query?.data) {
             await this.handleCallbackQuery(update);
+          } else if (update.message) {
+            await this.handleTextMessage(update);
           }
         }
       } catch (err) {
@@ -392,6 +414,108 @@ export class TelegramBridge {
       await this.apiCall('answerCallbackQuery', {
         callback_query_id: cq.id,
         text: `Error: ${msg}`.slice(0, 200),
+      });
+    }
+  }
+
+  // Correlates a plain-text reply to the force_reply prompt back to a
+  // pendingQuestions entry and resolves the question. Highest-risk surface
+  // in this plan: the only path that accepts arbitrary user-supplied text.
+  // Gate order below is a SECURITY property, not style — each gate MUST run
+  // strictly before the next (see e5-text-message-correlation.md).
+  private async handleTextMessage(update: TelegramUpdate): Promise<void> {
+    const msg = update.message!;
+
+    // Cheap shape check — non-text messages (stickers, photos, etc.) carry
+    // nothing for this channel. Safe to run before the security gates below
+    // since it inspects only the message's own shape, no sensitive routing.
+    if (!msg.text) return;
+
+    // [SECURITY GATE 1 — D10] from.id allowlist, runtime defense in depth.
+    // pollLoop's allowed_updates gate already prevents 'message' updates
+    // from reaching here at all when allowedUserId is unset, but this check
+    // does not rely solely on that upstream gate. Silent return, ZERO
+    // apiCall of any kind — no toast equivalent exists for plain-text
+    // replies, and responding at all would reveal the bot is listening to
+    // an unauthorized chat participant.
+    const allowedUserId = getConfig().allowedUserId;
+    if (allowedUserId && (!msg.from || String(msg.from.id) !== allowedUserId)) {
+      return;
+    }
+
+    // [SECURITY GATE 2 — D15] chat.id defense in depth. Silent return, same
+    // reasoning as gate 1 — does not assume gate 1 already narrowed the
+    // chat (closes the cross-chat message_id collision case).
+    if (msg.chat.id !== Number(this.chatId)) {
+      return;
+    }
+
+    // [D3] correlation: only a reply to a force_reply message this bot
+    // itself sent can resolve a question — no heuristic treats an arbitrary
+    // text message as an answer just because exactly one question pending.
+    const replyToID = msg.reply_to_message?.message_id;
+    if (!replyToID) return;
+
+    this.cleanupPendingQuestions();
+    let key: number | undefined;
+    let pending: PendingQuestion | undefined;
+    for (const [k, p] of this.pendingQuestions.entries()) {
+      if (p.forceReplyMessageID === replyToID) {
+        key = k;
+        pending = p;
+        break;
+      }
+    }
+    // [D14] "never existed", "not a force-reply message", and
+    // "expired-then-swept" are unified here — silent return, no
+    // question.expired toast (that only exists on the button path).
+    if (key === undefined || !pending) return;
+
+    const lang = getConfig().language;
+
+    // [D7] length cap — the one non-silent gate: a message IS sent, but the
+    // sensitive questionCallbackHandler action is never invoked. Entry is
+    // retained (not deleted) so the user can retry with a shorter answer.
+    const maxAnswerLength = getConfig().question.maxAnswerLength;
+    if (msg.text.length > maxAnswerLength) {
+      await this.apiCall('sendMessage', {
+        chat_id: this.chatId,
+        text: t('question.answer_too_long', lang).replace('N', String(maxAnswerLength)),
+      });
+      return;
+    }
+
+    const answers = pending.multiple
+      ? msg.text.split(',').map((s) => s.trim()).filter(Boolean)
+      : [msg.text.trim()];
+
+    try {
+      await this.questionCallbackHandler?.(pending.sessionID, pending.requestID, {
+        type: 'answer',
+        answers: [answers],
+      });
+      this.pendingQuestions.delete(key);
+
+      // [D12] confirm by editing the original force-reply message directly
+      // — never optionsMessageID, never a new message. The original text is
+      // reconstructed (deterministic from already-stored fields) rather
+      // than stored separately at trigger time.
+      const originalText = t('question.type_your_answer', lang).replace('N', pending.header);
+      const summary = pending.multiple ? answers.join(', ') : answers[0];
+      await this.apiCall('editMessageText', {
+        chat_id: this.chatId,
+        message_id: pending.forceReplyMessageID,
+        text: `${originalText}\n\n→ ${summary}`,
+      });
+    } catch (err) {
+      // [D13] any HTTP error deletes the entry unconditionally — a failure
+      // is never recoverable by retry regardless of which channel
+      // triggered it, same treatment as the button path.
+      const errMsg = err instanceof Error ? err.message : 'Unknown error';
+      this.pendingQuestions.delete(key);
+      await this.apiCall('sendMessage', {
+        chat_id: this.chatId,
+        text: `Error: ${errMsg}`.slice(0, 200),
       });
     }
   }
