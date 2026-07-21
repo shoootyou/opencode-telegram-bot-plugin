@@ -544,15 +544,17 @@ export class TelegramBridge {
       });
       this.pendingQuestions.delete(key);
 
-      // [D12] confirm by editing the original force-reply message directly
-      // — never optionsMessageID, never a new message. The original text is
-      // reconstructed (deterministic from already-stored fields) rather
-      // than stored separately at trigger time.
+      // [D12, superseded by plan 177] confirm via a NEW sendMessage call —
+      // Telegram's Bot API structurally rejects editMessageText on any
+      // message originally sent with reply_markup: { force_reply: true }
+      // ("Bad Request: message can't be edited", confirmed via live
+      // reproduction). The original text is reconstructed (deterministic
+      // from already-stored fields) rather than stored separately at
+      // trigger time.
       const originalText = t('question.type_your_answer', lang).replace('N', pending.header);
       const summary = pending.multiple ? answers.join(', ') : answers[0];
-      await this.apiCall('editMessageText', {
+      await this.apiCall('sendMessage', {
         chat_id: this.chatId,
-        message_id: pending.forceReplyMessageID,
         text: `${originalText}\n\n→ ${summary}`,
       });
     } catch (err) {
@@ -561,6 +563,16 @@ export class TelegramBridge {
       // triggered it, same treatment as the button path.
       const errMsg = err instanceof Error ? err.message : 'Unknown error';
       this.pendingQuestions.delete(key);
+      // Plan 177 (K4): log before notifying the user so this failure class
+      // is visible in container logs — IDs and error message only, never
+      // the raw answer text (chat-content-leak risk on an already
+      // authorized/correlated request; see plan 177's Notes for why this
+      // catch block is exempt from the silent-branch no-logging precedent).
+      console.error('[telegram] handleTextMessage: failed to resolve question', {
+        sessionID: pending.sessionID,
+        requestID: pending.requestID,
+        error: errMsg,
+      });
       await this.apiCall('sendMessage', {
         chat_id: this.chatId,
         text: `Error: ${errMsg}`.slice(0, 200),
