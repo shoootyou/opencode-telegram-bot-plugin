@@ -29,9 +29,11 @@
  *     pattern `handleSessionIdle`/`handleSessionError` already use for
  *     `sendSessionIdle`/`sendError`.
  *   - [E1/plan 178] `handleTodoUpdated` reuses its existing `sessionTitles.get(sessionID)`
- *     lookup (already used for `isNoiseSession`), applying `|| sessionID` only at the
- *     `sendTodosComplete(sessionID, title, todos)` call site — the previously-unused
- *     `_sessionID` param on `sendTodosComplete` is renamed and actually consumed.
+ *     lookup (already used for `isNoiseSession`), applying `|| sessionID` before the
+ *     `sendTodosComplete(title, todos)` call site — [Audit E1/round 2, HIGH]
+ *     `sendTodosComplete`'s previously-unused `_sessionID` param is removed
+ *     entirely (not renamed/consumed); the resolved `title` is the sole
+ *     session-identifying positional arg.
  *   - [E1/plan 178] `handleMessagePartUpdated` passes `sendSubtaskStarted` a new
  *     trailing 4th arg: `sessionID ? (title || sessionID) : undefined` — when the
  *     triggering `message.part.updated` event carries no `sessionID` at all (it's
@@ -269,10 +271,10 @@ describe('EventRouter todo completion notification — session title threading (
     clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
 
     expect(sendTodosComplete).toHaveBeenCalledTimes(1);
-    // E1/plan 178: sendTodosComplete's previously-unused `_sessionID` param
-    // is renamed and actually consumed; a new `sessionTitle` 2nd positional
-    // arg carries the resolved title.
-    expect(sendTodosComplete).toHaveBeenCalledWith('s1', 'Todo Session', event.properties.todos);
+    // Audit E1/round 2 (HIGH): sendTodosComplete's previously-unused
+    // `_sessionID` param was removed entirely; `sessionTitle` is now the
+    // sole session-identifying 1st positional arg.
+    expect(sendTodosComplete).toHaveBeenCalledWith('Todo Session', event.properties.todos);
   });
 
   it('falls back to the raw sessionID as the title when sessionTitles is cold (no prior session.created/session.updated)', async () => {
@@ -288,7 +290,7 @@ describe('EventRouter todo completion notification — session title threading (
     clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
 
     expect(sendTodosComplete).toHaveBeenCalledTimes(1);
-    expect(sendTodosComplete).toHaveBeenCalledWith('s1', 's1', event.properties.todos);
+    expect(sendTodosComplete).toHaveBeenCalledWith('s1', event.properties.todos);
   });
 });
 

@@ -1,14 +1,17 @@
 /**
  * @spec-handoff
- * @interface TelegramBridge#sendTodosComplete(sessionID: string, sessionTitle: string, todos: Array<{ content: string }>): Promise<void>
+ * @interface TelegramBridge#sendTodosComplete(sessionTitle: string, todos: Array<{ content: string }>): Promise<void>
  * @interface TelegramBridge#sendSubtaskStarted(description: string, agent: string, prompt: string | undefined, sessionTitle?: string): Promise<void>
  * @behavior
  *   - [E1/plan 178] Neither function had dedicated test coverage before this plan
  *     (plan README K5 — confirmed zero hits across src/__tests__/*.ts at plan-creation
  *     time); this file is their first suite.
- *   - `sendTodosComplete`'s previously-unused `_sessionID` param is renamed to
- *     `sessionID` and a new `sessionTitle: string` 2nd positional param is added
- *     (shifting `todos` to 3rd). Renders the session title line right after the
+ *   - [Audit E1/round 2, HIGH] `sendTodosComplete`'s previously-unused
+ *     `_sessionID` param is removed entirely (not renamed/consumed) — the
+ *     caller (router.ts) already resolves the final title string upstream,
+ *     so a raw `sessionID` positional arg carried no information the
+ *     function needed. `sessionTitle: string` is now the 1st positional
+ *     param, `todos` the 2nd. Renders the session title line right after the
  *     `todos.title` header line, using the exact `sendError`/`sendSessionIdle`
  *     reference pattern: `<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`.
  *   - `sendSubtaskStarted` gains a NEW trailing **optional** 4th param
@@ -36,7 +39,6 @@ import { ko } from '../i18n/ko.js';
 interface TelegramBridgeInternals {
   apiCall: (method: string, payload: Record<string, unknown>) => Promise<unknown>;
   sendTodosComplete: (
-    sessionID: string,
     sessionTitle: string,
     todos: Array<{ content: string }>
   ) => Promise<void>;
@@ -115,7 +117,7 @@ describe('TelegramBridge#sendTodosComplete — session title rendering (E1/plan 
     const { internals, apiCallSpy } = createBridge();
     const todos = [{ content: 'Write the spec' }, { content: 'Implement it' }];
 
-    await internals.sendTodosComplete('s1', 'Todo Session', todos);
+    await internals.sendTodosComplete('Todo Session', todos);
 
     const payload = findSendMessagePayload(apiCallSpy);
     expect(payload).toBeDefined();
@@ -131,7 +133,7 @@ describe('TelegramBridge#sendTodosComplete — session title rendering (E1/plan 
     const { internals, apiCallSpy } = createBridge();
     const todos = [{ content: 'Write the spec' }];
 
-    await internals.sendTodosComplete('s1', 's1', todos);
+    await internals.sendTodosComplete('s1', todos);
 
     const payload = findSendMessagePayload(apiCallSpy);
     const text = payload?.['text'] as string;
@@ -142,7 +144,7 @@ describe('TelegramBridge#sendTodosComplete — session title rendering (E1/plan 
     const { internals, apiCallSpy } = createBridge();
     const todos = [{ content: 'First todo' }, { content: 'Second todo' }];
 
-    await internals.sendTodosComplete('s1', 'Todo Session', todos);
+    await internals.sendTodosComplete('Todo Session', todos);
 
     const payload = findSendMessagePayload(apiCallSpy);
     const text = payload?.['text'] as string;

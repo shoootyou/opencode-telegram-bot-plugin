@@ -254,7 +254,7 @@ export class EventRouter {
 
     if (allCompleted) {
       const sessionTitle = title || sessionID;
-      await this.telegram.sendTodosComplete(sessionID, sessionTitle, todos);
+      await this.telegram.sendTodosComplete(sessionTitle, todos);
     }
   }
 

@@ -756,7 +756,7 @@ export class TelegramBridge {
     return lines;
   }
 
-  async sendTodosComplete(sessionID: string, sessionTitle: string, todos: Array<{ content: string }>): Promise<void> {
+  async sendTodosComplete(sessionTitle: string, todos: Array<{ content: string }>): Promise<void> {
     const lang = getConfig().language;
     const lines = [
       `<b>${t('todos.title', lang)}</b>`,
