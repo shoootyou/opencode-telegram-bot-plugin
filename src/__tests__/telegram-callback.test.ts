@@ -39,6 +39,20 @@
  *     permission path's error-retains-entry precedent — must be asserted explicitly).
  *   - `q:` custom-trigger → handler untouched, entry untouched except `forceReplyMessageID`;
  *     sent payload uses `force_reply`, not `inline_keyboard`.
+ *   - [E6 audit round 1 remediation, groups 8-11] `q:` custom-trigger MUST: (8) escape
+ *     `pending.header` with the existing `escapeHtml()` util before interpolating it into
+ *     the `force_reply` prompt text (parse_mode: 'HTML'); (9) wrap its `apiCall`
+ *     invocation(s) in a try/catch — an error must resolve `handleCallbackQuery`
+ *     normally (never throw/escape uncaught) and surface an `answerCallbackQuery` error
+ *     toast, WITHOUT deleting the `pendingQuestions` entry (a custom-trigger failure is
+ *     a UI-only infra hiccup, not a sensitive-action failure — the sibling option/skip
+ *     buttons on the same message must keep working, unlike D13's unconditional delete
+ *     for resolveQuestionAction); (10) that error toast text must be bounded via
+ *     `` `Error: ${msg}`.slice(0, 200) ``, matching every other error toast in this file;
+ *     (11) the null-handler guard reached by `q:` callbacks must check
+ *     `this.questionCallbackHandler`, not only `this.callbackHandler` (the permission
+ *     handler) — a bridge with a registered permission handler but no registered
+ *     question handler must NOT silently ack 'OK' and open the compose prompt.
  * @see ../telegram.ts (handleCallbackQuery, handleQuestionCallback [to add],
  *   cleanupPendingPermissions, cleanupPendingQuestions), ../types.ts
  *   (TelegramUpdate.callback_query, QuestionCallbackHandler [to add]), ../config.ts
@@ -269,17 +283,50 @@ function makePendingQuestion(overrides: Partial<PendingQuestion> = {}): PendingQ
 
 const ALLOWED_USER_ID = '111111';
 
-afterEach(() => {
+// Full-snapshot + restore-diff isolation, backported from config.test.ts (E6 audit
+// finding, round 1, LOW/Shin): a prior ad-hoc afterEach-only cleanup missed re-clearing
+// OPENCODE_TELEGRAM_ALLOWED_USER_ID before EACH test (only after), so a shell-exported
+// value (e.g. `OPENCODE_TELEGRAM_ALLOWED_USER_ID=999999 vitest ...`) leaked into tests
+// that assert the "no allowedUserId configured" default (e.g. the baseline replay-guard
+// test), producing false failures unrelated to what those tests actually validate.
+// Snapshot captures every OPENCODE_TELEGRAM_* var present at file-load time; restoreEnv
+// diffs against it and also sweeps any NEW OPENCODE_TELEGRAM_* key a test introduced
+// mid-run (config.test.ts's own diff loop only covers keys already in its snapshot —
+// this closes that gap for this file).
+const originalEnv = { ...process.env };
+
+function restoreEnv(): void {
+  const keys = new Set([
+    ...Object.keys(process.env).filter((k) => k.startsWith('OPENCODE_TELEGRAM_')),
+    ...Object.keys(originalEnv).filter((k) => k.startsWith('OPENCODE_TELEGRAM_')),
+  ]);
+  for (const key of keys) {
+    if (process.env[key] !== originalEnv[key]) {
+      if (originalEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = originalEnv[key];
+      }
+    }
+  }
+}
+
+beforeEach(() => {
   clearConfigCache();
+  // Factory defaults (language: 'ko', allowedUserId: unset) unless a test opts in
+  // explicitly via an assignment of its own — mirrors telegram-question.test.ts's
+  // equivalent guard.
   delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
   delete process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'];
+});
+
+afterEach(() => {
+  clearConfigCache();
+  restoreEnv();
   vi.restoreAllMocks();
 });
 
 describe('TelegramBridge#handleCallbackQuery — authorized + baseline TTL/lookup matrix', () => {
-  beforeEach(() => {
-    clearConfigCache();
-  });
 
   it('invokes callbackHandler with (sessionID, permissionID, response) when from.id matches the configured allowlist', async () => {
     process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'] = ALLOWED_USER_ID;
@@ -512,5 +559,132 @@ describe('TelegramBridge#handleCallbackQuery — q: question callbacks [NEW, E4]
     // before the p:/q: branch and before any pendingQuestions mutation, so the entry
     // must survive an unauthorized attempt.
     expect(internals.pendingQuestions.has(key)).toBe(true);
+  });
+
+  // Group 8 [NEW, E6 audit round 1 remediation — HIGH/Sho]: pending.header is
+  // interpolated into the force_reply prompt text WITHOUT escapeHtml(), even though the
+  // message is sent with parse_mode: 'HTML' — every other place question.header reaches
+  // an HTML-mode message (sendQuestionRequest, buildQuestionFallbackLines) escapes it.
+  it('RED (HIGH): escapes HTML special characters in pending.header before interpolating into the force_reply prompt text (parse_mode: HTML)', async () => {
+    const { internals, apiCallSpy } = createQuestionBridge();
+
+    const key = 20;
+    const rawHeader = 'A & B <script>alert(1)</script> "quote"';
+    internals.pendingQuestions.set(key, makePendingQuestion({ header: rawHeader }));
+
+    await internals.handleCallbackQuery(makeQuestionUpdate(key, 'custom', 999));
+
+    const sendPayload = findApiCallPayload(apiCallSpy, 'sendMessage');
+    const text = sendPayload?.['text'] as string;
+    expect(text).not.toContain(rawHeader);
+    expect(text).toContain('A &amp; B &lt;script&gt;alert(1)&lt;/script&gt; &quot;quote&quot;');
+    expect(text).not.toContain('<script>');
+  });
+
+  // Group 9 [NEW, E6 audit round 1 remediation — MEDIUM/Sho]: the custom branch (unlike
+  // option-select/skip, which both go through resolveQuestionAction's try/catch) has NO
+  // try/catch at all — an apiCall rejection inside it currently escapes
+  // handleQuestionCallback uncaught, propagating all the way out of handleCallbackQuery.
+  it('RED (MEDIUM): an apiCall failure inside the custom branch (e.g. sending the force_reply prompt) is handled locally — handleCallbackQuery resolves without throwing and surfaces a visible error toast, matching the try/catch pattern resolveQuestionAction already uses for option-select/skip', async () => {
+    const { internals, apiCallSpy, questionCallbackHandler } = createQuestionBridge();
+    apiCallSpy.mockImplementation(async (method: string) => {
+      if (method === 'sendMessage') {
+        throw new Error('network unreachable');
+      }
+      return undefined;
+    });
+
+    const key = 21;
+    internals.pendingQuestions.set(key, makePendingQuestion());
+
+    // Pre-fix, this rejects (the apiCall throw escapes uncaught) and the assertion
+    // below fails/errors instead of merely reporting a false "resolves" — that IS the
+    // RED signal for this finding.
+    await expect(
+      internals.handleCallbackQuery(makeQuestionUpdate(key, 'custom', 999))
+    ).resolves.toBeUndefined();
+
+    expect(questionCallbackHandler).not.toHaveBeenCalled();
+
+    const ackCalls = apiCallSpy.mock.calls
+      .filter(([method]) => method === 'answerCallbackQuery')
+      .map(([, payload]) => payload as Record<string, unknown>);
+    const errorAck = ackCalls.find(
+      (p) => typeof p['text'] === 'string' && /error/i.test(p['text'] as string)
+    );
+    expect(errorAck).toBeDefined();
+    expect(errorAck?.['text']).toContain('network unreachable');
+
+    // Unlike D13's unconditional-delete-on-error (option-select/skip, where the failed
+    // action IS the sensitive questionCallbackHandler call), a failure here is only an
+    // infra hiccup on the UI-only custom trigger — the sibling option/skip buttons on
+    // the same message must keep working, so the entry must NOT be deleted.
+    expect(internals.pendingQuestions.has(key)).toBe(true);
+    expect(internals.pendingQuestions.get(key)?.forceReplyMessageID).toBeUndefined();
+  });
+
+  // Group 10 [NEW, E6 audit round 1 remediation — LOW/Sho]: once Group 9's try/catch is
+  // added, the error toast text must be bounded the same way every other error toast in
+  // this file already is (`Error: ${msg}`.slice(0, 200)) — an unbounded error message
+  // could produce a misleading/rejected Telegram toast.
+  it('RED (LOW): a long apiCall error message in the custom branch is truncated to 200 chars in the error toast, matching the `Error: ${msg}`.slice(0, 200) pattern used by every other error branch in this file', async () => {
+    const { internals, apiCallSpy } = createQuestionBridge();
+    const longMessage = 'x'.repeat(250);
+    apiCallSpy.mockImplementation(async (method: string) => {
+      if (method === 'sendMessage') {
+        throw new Error(longMessage);
+      }
+      return undefined;
+    });
+
+    const key = 22;
+    internals.pendingQuestions.set(key, makePendingQuestion());
+
+    await expect(
+      internals.handleCallbackQuery(makeQuestionUpdate(key, 'custom', 999))
+    ).resolves.toBeUndefined();
+
+    const ackCalls = apiCallSpy.mock.calls
+      .filter(([method]) => method === 'answerCallbackQuery')
+      .map(([, payload]) => payload as Record<string, unknown>);
+    const errorAck = ackCalls.find(
+      (p) => typeof p['text'] === 'string' && /error/i.test(p['text'] as string)
+    );
+    expect(errorAck).toBeDefined();
+    const text = errorAck?.['text'] as string;
+    expect(text.length).toBeLessThanOrEqual(200);
+    expect(text).toBe(`Error: ${longMessage}`.slice(0, 200));
+  });
+
+  // Group 11 [NEW, E6 audit round 1 remediation — MEDIUM/Sho]: the null-handler guard
+  // at the top of handleCallbackQuery checks `this.callbackHandler` (the PERMISSION
+  // handler) for every callback, including q: ones — it never checks
+  // `this.questionCallbackHandler`. A bridge with a registered permission handler but no
+  // registered question handler sails past that guard, and the custom branch has no
+  // handler check of its own either — it acks 'OK' and opens the compose prompt as if
+  // everything worked, a false "success" no answer can ever actually resolve.
+  it('RED (MEDIUM): questionCallbackHandler never registered (only the permission handler is) — the custom trigger must NOT succeed silently with a false "OK"', async () => {
+    const bridge = new TelegramBridge({ botToken: 'test-token', chatId: 'test-chat-id' });
+    const internals = bridge as unknown as TelegramBridgeInternals;
+    const apiCallSpy = createQuestionApiCallSpy(internals);
+    // Permission handler IS registered (this is what today's guard actually checks).
+    // questionCallbackHandler deliberately is NEVER registered (no onQuestionCallback
+    // call at all) — this is the exact gap this finding documents.
+    bridge.onPermissionCallback(vi.fn());
+
+    const key = 23;
+    internals.pendingQuestions.set(key, makePendingQuestion());
+
+    await internals.handleCallbackQuery(makeQuestionUpdate(key, 'custom', 999));
+
+    const ackText = findApiCallPayload(apiCallSpy, 'answerCallbackQuery')?.['text'];
+    // Today's bug: this comes back 'OK' because the outer guard only ever checks
+    // `this.callbackHandler`, never `this.questionCallbackHandler`.
+    expect(ackText).not.toBe('OK');
+    expect(ackText).toMatch(/no handler|unavailable|not available/i);
+    // Must not proceed to open the compose prompt when there is no handler that could
+    // ever resolve the answer it would go on to collect.
+    expect(findApiCallPayload(apiCallSpy, 'sendMessage')).toBeUndefined();
+    expect(internals.pendingQuestions.get(key)?.forceReplyMessageID).toBeUndefined();
   });
 });
