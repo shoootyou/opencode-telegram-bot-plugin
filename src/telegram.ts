@@ -2,7 +2,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import type { TelegramConfig, PermissionCallbackHandler, InlineKeyboardButton, TelegramUpdate, SessionSummary, FileDiff, QuestionInfo, QuestionOption } from './types.js';
+import type { TelegramConfig, PermissionCallbackHandler, QuestionCallbackHandler, InlineKeyboardButton, TelegramUpdate, SessionSummary, FileDiff, QuestionInfo, QuestionOption } from './types.js';
 import { t } from './i18n/index.js';
 import { getConfig } from './config.js';
 import { checkAndStore } from './dedup.js';
@@ -38,10 +38,13 @@ interface QueuedMessage {
   priority: 'high' | 'normal';
 }
 
+type CallbackQuery = NonNullable<TelegramUpdate['callback_query']>;
+
 export class TelegramBridge {
   private botToken: string;
   private chatId: string;
   private callbackHandler: PermissionCallbackHandler | null = null;
+  private questionCallbackHandler: QuestionCallbackHandler | null = null;
   private polling = false;
   private pollOffset = 0;
   private lockFd: number | null = null;
@@ -64,6 +67,10 @@ export class TelegramBridge {
 
   onPermissionCallback(handler: PermissionCallbackHandler): void {
     this.callbackHandler = handler;
+  }
+
+  onQuestionCallback(handler: QuestionCallbackHandler): void {
+    this.questionCallbackHandler = handler;
   }
 
   async start(): Promise<void> {
@@ -205,8 +212,13 @@ export class TelegramBridge {
       return;
     }
 
-    // Parse short callback_data: "p:<key>:<response>"
+    // Parse short callback_data: "p:<key>:<response>" or "q:<key>:<action>"
     const parts = data.split(':');
+    if (parts[0] === 'q') {
+      await this.handleQuestionCallback(cq, parts);
+      return;
+    }
+
     if (parts[0] !== 'p' || parts.length < 3) {
       await this.apiCall('answerCallbackQuery', {
         callback_query_id: cq.id,
@@ -268,6 +280,115 @@ export class TelegramBridge {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
+      await this.apiCall('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: `Error: ${msg}`.slice(0, 200),
+      });
+    }
+  }
+
+  // Parses "q:<key>:<index|reject|custom>" callback_data. The `from.id`
+  // allowlist check already ran in handleCallbackQuery before this method is
+  // reached (D6 — reused unchanged for both p:/q: paths).
+  private async handleQuestionCallback(cq: CallbackQuery, parts: string[]): Promise<void> {
+    const key = parseInt(parts[1] ?? '', 10);
+    const action = parts[2] ?? '';
+    const lang = getConfig().language;
+
+    this.cleanupPendingQuestions();
+    const pending = this.pendingQuestions.get(key);
+    if (!pending) {
+      await this.apiCall('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: t('question.expired', lang),
+      });
+      return;
+    }
+
+    const optionIndex = Number(action);
+    const isOptionIndex =
+      action !== '' &&
+      Number.isInteger(optionIndex) &&
+      optionIndex >= 0 &&
+      optionIndex < pending.options.length;
+
+    if (isOptionIndex) {
+      const label = pending.options[optionIndex]!.label;
+      await this.resolveQuestionAction(cq, key, pending, { type: 'answer', answers: [[label]] }, label);
+      return;
+    }
+
+    if (action === 'reject') {
+      const skippedText = t('question.skipped', lang);
+      await this.resolveQuestionAction(cq, key, pending, { type: 'reject' }, skippedText);
+      return;
+    }
+
+    if (action === 'custom') {
+      // Neither calls questionCallbackHandler nor deletes the pending entry —
+      // this is a UI-only trigger that opens a force_reply prompt; the entry
+      // is mutated in place (forceReplyMessageID) so it stays discoverable
+      // for E5's free-text correlation.
+      await this.apiCall('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: 'OK',
+      });
+
+      const response = await this.apiCall<{ message_id: number }>('sendMessage', {
+        chat_id: this.chatId,
+        text: t('question.type_your_answer', lang).replace('N', pending.header),
+        parse_mode: 'HTML',
+        reply_markup: { force_reply: true, selective: true },
+      });
+
+      pending.forceReplyMessageID = response.message_id;
+      return;
+    }
+
+    await this.apiCall('answerCallbackQuery', {
+      callback_query_id: cq.id,
+      text: 'Invalid response',
+    });
+  }
+
+  // Shared by option-select and skip: calls questionCallbackHandler, then
+  // either (success) deletes the entry, acks with ackText, and edits
+  // cq.message to append "\n\n→ <ackText>" (Decision K5 — uses the incoming
+  // update's message fields, not the stored optionsMessageID), or (error)
+  // acks with the error text and unconditionally deletes the entry (D13 —
+  // diverges on purpose from the permission path's retain-on-error
+  // behavior above).
+  private async resolveQuestionAction(
+    cq: CallbackQuery,
+    key: number,
+    pending: PendingQuestion,
+    action: { type: 'answer'; answers: string[][] } | { type: 'reject' },
+    ackText: string
+  ): Promise<void> {
+    try {
+      await this.questionCallbackHandler?.(pending.sessionID, pending.requestID, action);
+      this.pendingQuestions.delete(key);
+
+      await this.apiCall('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: ackText,
+      });
+
+      if (cq.message) {
+        try {
+          const newText = `${cq.message.text || ''}\n\n→ ${ackText}`;
+          await this.apiCall('editMessageText', {
+            chat_id: cq.message.chat.id,
+            message_id: cq.message.message_id,
+            text: newText,
+          });
+        } catch {
+          // editMessageText can fail on old/unchanged messages — non-critical
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      this.pendingQuestions.delete(key);
       await this.apiCall('answerCallbackQuery', {
         callback_query_id: cq.id,
         text: `Error: ${msg}`.slice(0, 200),

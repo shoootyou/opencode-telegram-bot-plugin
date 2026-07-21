@@ -1,5 +1,6 @@
 import { TelegramBridge } from './telegram.js';
 import { EventRouter } from './router.js';
+import { replyQuestion, rejectQuestion } from './question-client.js';
 
 interface PluginContext {
   client: {
@@ -42,6 +43,29 @@ const OpencodeTelegram = async (ctx: PluginContext): Promise<PluginResult> => {
       '[opencode-telegram-bot] Failed to reply to permission:',
         err instanceof Error ? err.message : err
       );
+    }
+  });
+
+  telegram.onQuestionCallback(async (_sessionID, requestID, action) => {
+    try {
+      if (action.type === 'answer') {
+        await replyQuestion(ctx.client, {
+          requestID,
+          answers: action.answers,
+          directory: ctx.directory,
+        });
+      } else {
+        await rejectQuestion(ctx.client, { requestID, directory: ctx.directory });
+      }
+    } catch (err) {
+      console.error(
+        '[opencode-telegram-bot] Failed to reply to question:',
+        err instanceof Error ? err.message : err
+      );
+      // Unlike onPermissionCallback above (which swallows), this error must
+      // propagate to telegram.ts's handleQuestionCallback so D13's
+      // unconditional delete-on-error path actually fires.
+      throw err;
     }
   });
 

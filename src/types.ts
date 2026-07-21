@@ -36,6 +36,15 @@ export type PermissionCallbackHandler = (
   response: 'once' | 'always' | 'reject'
 ) => Promise<void>;
 
+// Question callback handler
+export type QuestionCallbackHandler = (
+  sessionID: string,
+  requestID: string,
+  action:
+    | { type: 'answer'; answers: string[][] }
+    | { type: 'reject' },
+) => Promise<void>;
+
 // Session state tracking
 export interface SessionState {
   status: 'busy' | 'idle' | 'retry';
