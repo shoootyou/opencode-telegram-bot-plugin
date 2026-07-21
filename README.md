@@ -81,6 +81,7 @@ opencode
 | `OPENCODE_TELEGRAM_LANGUAGE` | Language for notifications (`ko` or `en`) | `ko` |
 | `OPENCODE_TELEGRAM_NOTIFY_SESSION` | Session idle notifications | `true` |
 | `OPENCODE_TELEGRAM_NOTIFY_PERMISSION` | Permission request notifications | `true` |
+| `OPENCODE_TELEGRAM_NOTIFY_QUESTION` | Notification when OpenCode asks a question (`question.asked`) — notify only, cannot be answered from Telegram | `true` |
 | `OPENCODE_TELEGRAM_NOTIFY_TODO` | Todo completion notifications | `false` |
 | `OPENCODE_TELEGRAM_NOTIFY_SUBTASK` | Subtask start notifications | `false` |
 | `OPENCODE_TELEGRAM_NOTIFY_ERROR` | Error notifications | `true` |
@@ -153,6 +154,7 @@ Control which notifications you receive:
 ```bash
 export OPENCODE_TELEGRAM_NOTIFY_SESSION="false"     # Disable session idle
 export OPENCODE_TELEGRAM_NOTIFY_FILE_LIST="false"   # Disable file list
+export OPENCODE_TELEGRAM_NOTIFY_QUESTION="false"    # Disable question notifications
 export OPENCODE_TELEGRAM_NOTIFY_TODO="false"        # Disable todo summaries
 export OPENCODE_TELEGRAM_NOTIFY_SUBTASK="false"     # Disable subtask notifications
 export OPENCODE_TELEGRAM_NOTIFY_ERROR="false"       # Disable errors (not recommended)
