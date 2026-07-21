@@ -121,6 +121,13 @@ function enablePolling(): void {
 
 beforeEach(() => {
   clearConfigCache();
+  // Guard against shell-exported OPENCODE_TELEGRAM_* vars (e.g. a real bot's
+  // .env sourced into the dev shell) leaking into the very first test. Tests
+  // rely on the factory defaults (language: 'ko', polling.enabled: false)
+  // unless a test opts in explicitly (see enablePolling() below) — mirrors
+  // the delete-before-read pattern config.test.ts uses per-test.
+  delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
+  delete process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'];
   // Rate limiting is orthogonal to what this file validates (notification
   // content + skipDedup/no-keyboard wiring) — disable it so multi-call
   // tests don't block on the real 5s default minIntervalMs.
@@ -129,6 +136,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearConfigCache();
+  delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
   delete process.env['OPENCODE_TELEGRAM_RATE_LIMIT_ENABLED'];
   delete process.env['OPENCODE_TELEGRAM_DEDUP_ENABLED'];
   delete process.env['OPENCODE_TELEGRAM_BATCH_ENABLED'];
