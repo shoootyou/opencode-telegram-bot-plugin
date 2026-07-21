@@ -271,6 +271,7 @@ const ALLOWED_USER_ID = '111111';
 
 afterEach(() => {
   clearConfigCache();
+  delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
   delete process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'];
   vi.restoreAllMocks();
 });
@@ -363,6 +364,11 @@ describe('TelegramBridge#handleCallbackQuery — from.id allowlist [NEW, motivat
 describe('TelegramBridge#handleCallbackQuery — q: question callbacks [NEW, E4]', () => {
   beforeEach(() => {
     clearConfigCache();
+    // Guard against a shell-exported OPENCODE_TELEGRAM_LANGUAGE (e.g. a real bot's
+    // .env sourced into the dev shell) leaking into these tests — they assert exact
+    // ko.question.* strings and rely on the factory default (language: 'ko'). Same
+    // isolation gap already fixed for telegram-question.test.ts (commit 7936d79).
+    delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
   });
 
   // Group 1: option select, success.
