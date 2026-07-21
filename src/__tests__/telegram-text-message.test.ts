@@ -542,6 +542,17 @@ describe('TelegramBridge#handleTextMessage — error handling (D13)', () => {
     const serializedLog = JSON.stringify(consoleErrorSpy.mock.calls);
     expect(serializedLog).not.toContain('my answer');
 
+    // Structural guard (Shin audit finding, medium — the anti-leak check above
+    // only proves the ABSENCE of forbidden content; it says nothing about
+    // whether the log is actually useful. Plan 177 (K4)'s whole point is
+    // production-log correlation, so the log must POSITIVELY contain the
+    // sessionID/requestID from the fixture's pending entry (makePendingQuestion's
+    // 's1'/'req1' defaults) — without this, a broken implementation that logs an
+    // empty object `{}` (or omits the IDs entirely) would pass the anti-leak
+    // assertion above while being useless for the K4 use case it exists for.
+    expect(serializedLog).toContain('s1');
+    expect(serializedLog).toContain('req1');
+
     consoleErrorSpy.mockRestore();
   });
 });
