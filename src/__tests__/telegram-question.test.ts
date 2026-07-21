@@ -1,64 +1,95 @@
 /**
  * @spec-handoff
- * @interface TelegramBridge#sendQuestionNotification(sessionID: string, questions: QuestionInfo[]): Promise<void>
+ * @interface TelegramBridge#sendQuestionRequest(sessionID: string, requestID: string, questions: QuestionInfo[]): Promise<void>
  * @behavior
- *   - [NEW, E9] Notification-only message informing the user that OpenCode
- *     is waiting for input on one or more `ask`-tool questions.
- *   - Sends via the existing private `sendMessage(text, undefined, true)` —
- *     2nd param `undefined` (NO `inlineKeyboard`) and 3rd param `true`
- *     (`skipDedup`). Mirrors `sendPermissionRequest`'s non-polling branch
- *     exactly, NOT `sendSessionIdle`/`sendTodosComplete`/`sendSubtaskStarted`/
- *     `sendError` (which call `sendMessage(text)` with no 3rd arg and are
- *     therefore subject to dedup + the batch-flush timer).
- *   - `skipDedup: true` sets `priority: 'high'` inside `sendMessage`, which
- *     bypasses the `batch.enabled && priority === 'normal'` queueing branch
- *     and sends immediately via `sendWithRateLimit` — a question blocks
- *     session execution the same way a permission request does, so it must
- *     never be silently deduped against a similarly-worded prior message or
- *     delayed by the `batch.intervalMs` window.
- *   - Reuses the EXISTING, currently-orphaned i18n keys already defined in
- *     `src/i18n/en.ts` / `src/i18n/ko.ts` under `session.waiting.*` (`title`,
- *     `prompt`, `please_respond`) — these keys exist and are already tested
- *     (`i18n.test.ts`) but are not wired to any handler today. No new i18n
- *     keys are added by this step.
- *   - Renders EVERY entry in `questions[]` (a request can bundle multiple
- *     questions — do not assume length 1): escaped `header` (in an `<i>`
- *     tag) and escaped `question` text (indented), using `escapeHtml` on all
- *     interpolated content, matching every other `send*` method's
- *     convention.
- *   - Does NOT render `options` / `multiple` / `custom` in the message body
- *     — out of scope for this notification-only "go check OpenCode" ping.
+ *   - [E3] Renamed/extended from `sendQuestionNotification` (plan `173`/E9). Implements
+ *     the RFC's 4-branch gate, evaluated in this order:
+ *     1. `questions.length > 1` OR `!getConfig().polling.enabled` -> notify-only fallback
+ *        (header + escaped `header`/`question` per entry, NO `reply_markup`) — identical
+ *        rendering to E9's `sendQuestionNotification`, extracted into a shared helper.
+ *     2. Else `questions.length === 1 && questions[0].multiple === true &&
+ *        questions[0].custom === false` (D9) -> same fallback helper PLUS an extra line:
+ *        `t('question.multiple_custom_unsupported', lang)`.
+ *     3. Else -> interactive path: builds an inline keyboard (one button per
+ *        `option.label`, `callback_data: q:<key>:<optionIndex>`; a skip button
+ *        `callback_data: q:<key>:reject`; and, ONLY IF `questions[0].custom !== false &&
+ *        getConfig().allowedUserId` is truthy, a custom-answer button
+ *        `callback_data: q:<key>:custom`), sends via a DIRECT `apiCall('sendMessage', ...)`
+ *        (not the private `sendMessage()` wrapper, to capture `message_id`), and stores a
+ *        `PendingQuestion` in `pendingQuestions` keyed by the SHARED `nextCallbackKey`
+ *        counter instance already used by `pendingPermissions` (D11 — same field, no
+ *        second counter).
+ *     4. If `multiple === true` on the interactive path (only reachable there when
+ *        `custom !== false`, since D9 already diverted the `custom === false` case),
+ *        the message text gets an extra `t('question.multiple_hint', lang)` line.
  * @edge-cases
- *   - Single-question array -> outgoing message text contains that
- *     question's escaped header + escaped question text.
- *   - Multi-question array (2+ entries) -> outgoing message text contains
- *     ALL entries' escaped header + text, not just `questions[0]`.
- *   - Outgoing `apiCall('sendMessage', payload)` has NO `reply_markup` key
- *     — proves notification-only (no interactive/reply capability). This is
- *     the defining constraint of this step: Decision D9 explicitly scopes
- *     out answering a question from Telegram (inline keyboard, callback
- *     correlation back to the pending `question.asked` request) — see the
- *     plan README for the scope rationale. Do not add any interactive/reply
- *     capability when implementing this.
- * @see ../telegram.ts (sendQuestionNotification to add; sendPermissionRequest
- *   is the pattern to mirror for the skipDedup/no-keyboard call), ../types.ts
- *   (QuestionInfo, QuestionOption to add), ../i18n/en.ts / ../i18n/ko.ts
- *   (session.waiting.* keys — reused, not added)
+ *   - `>1` questions -> fallback, no keyboard (branch 1a).
+ *   - `polling.enabled: false` (default) + 1 question -> fallback, no keyboard (branch 1b).
+ *   - `multiple: true, custom: false`, 1 question, polling enabled -> fallback + the D9
+ *     unsupported-combo line, no keyboard (branch 2, distinct from branch 1's own trigger).
+ *   - Interactive path: custom button present iff `custom !== false && allowedUserId` set;
+ *     absent when `allowedUserId` unset even with `custom !== false`; absent when
+ *     `custom === false` (non-D9, i.e. `multiple` not `true`) even with `allowedUserId` set.
+ *   - `multiple: true, custom: true` (interactive) -> `multiple_hint` line present;
+ *     `multiple: false`/undefined -> absent.
+ *   - Successful interactive send -> exactly one `pendingQuestions` entry with correct
+ *     `sessionID`/`requestID`/`header`/`options`/`multiple`/`custom`/`optionsMessageID`.
+ *   - `nextCallbackKey` is the SAME instance field used by `sendPermissionRequest` — a
+ *     permission send followed by a question send yields sequential keys across both
+ *     `pendingPermissions`/`pendingQuestions` Maps, not independently-reset counters.
+ * @see ../telegram.ts (sendQuestionRequest, PendingQuestion, cleanupPendingQuestions,
+ *   PENDING_QUESTION_TTL_MS to add; sendPermissionRequest is the row-grouping/counter
+ *   precedent), ../types.ts (QuestionInfo, QuestionOption), ../i18n/ko.ts / ../i18n/en.ts
+ *   (question.* keys — already defined by E2, reused here)
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { TelegramBridge } from '../telegram.js';
 import { clearConfigCache } from '../config.js';
-import type { QuestionInfo } from '../types.js';
+import { ko } from '../i18n/ko.js';
+import type { QuestionInfo, QuestionOption, InlineKeyboardButton } from '../types.js';
+
+// Local mirror of the not-yet-existing PendingQuestion interface (per E3 spec) — kept
+// local rather than imported since telegram.ts doesn't declare it yet. Mirrors the same
+// pattern telegram-callback.test.ts uses for PendingPermission ahead of E4.
+interface PendingQuestion {
+  sessionID: string;
+  requestID: string;
+  header: string;
+  options: QuestionOption[];
+  multiple: boolean;
+  custom: boolean;
+  optionsMessageID: number;
+  forceReplyMessageID?: number;
+  createdAt: number;
+}
+
+interface PendingPermission {
+  sessionID: string;
+  permissionID: string;
+  createdAt: number;
+}
 
 interface TelegramBridgeInternals {
   apiCall: (method: string, payload: Record<string, unknown>) => Promise<unknown>;
-  sendQuestionNotification: (sessionID: string, questions: QuestionInfo[]) => Promise<void>;
+  sendQuestionRequest: (sessionID: string, requestID: string, questions: QuestionInfo[]) => Promise<void>;
+  sendPermissionRequest: (
+    sessionID: string,
+    permissionID: string,
+    permission: string,
+    metadata: Record<string, unknown>
+  ) => Promise<void>;
+  pendingQuestions: Map<number, PendingQuestion>;
+  pendingPermissions: Map<number, PendingPermission>;
 }
 
 type ApiCallSpy = ReturnType<typeof createApiCallSpy>;
 
+// Resolves every apiCall with a { message_id } shape — harmless for the notify-only
+// fallback paths (which fire-and-forget through the private sendMessage() wrapper and
+// never inspect the response) and required for the interactive path, which captures
+// message_id directly off the raw apiCall response to populate optionsMessageID.
 function createApiCallSpy(internals: TelegramBridgeInternals) {
-  return vi.spyOn(internals, 'apiCall').mockResolvedValue(undefined);
+  return vi.spyOn(internals, 'apiCall').mockResolvedValue({ message_id: 42 });
 }
 
 function createBridge() {
@@ -76,6 +107,18 @@ function findSendMessagePayload(apiCallSpy: ApiCallSpy): Record<string, unknown>
   return call?.[1] as Record<string, unknown> | undefined;
 }
 
+function flattenKeyboard(payload: Record<string, unknown> | undefined): InlineKeyboardButton[] {
+  const replyMarkup = payload?.['reply_markup'] as
+    | { inline_keyboard?: InlineKeyboardButton[][] }
+    | undefined;
+  return (replyMarkup?.inline_keyboard ?? []).flat();
+}
+
+function enablePolling(): void {
+  process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'] = 'true';
+  clearConfigCache();
+}
+
 beforeEach(() => {
   clearConfigCache();
   // Rate limiting is orthogonal to what this file validates (notification
@@ -89,17 +132,19 @@ afterEach(() => {
   delete process.env['OPENCODE_TELEGRAM_RATE_LIMIT_ENABLED'];
   delete process.env['OPENCODE_TELEGRAM_DEDUP_ENABLED'];
   delete process.env['OPENCODE_TELEGRAM_BATCH_ENABLED'];
+  delete process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'];
+  delete process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'];
   vi.restoreAllMocks();
 });
 
-describe('TelegramBridge#sendQuestionNotification', () => {
-  it('sends a message with NO reply_markup key (notification-only — proves no inline keyboard is attached)', async () => {
+describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate branch 1)', () => {
+  it('sends a message with NO reply_markup key when polling is disabled (default) for a single question', async () => {
     const { internals, apiCallSpy } = createBridge();
     const questions: QuestionInfo[] = [
       { question: 'Which approach?', header: 'Approach', options: [] },
     ];
 
-    await internals.sendQuestionNotification('s1', questions);
+    await internals.sendQuestionRequest('s1', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     expect(payload).toBeDefined();
@@ -116,7 +161,7 @@ describe('TelegramBridge#sendQuestionNotification', () => {
       },
     ];
 
-    await internals.sendQuestionNotification('s1', questions);
+    await internals.sendQuestionRequest('s1', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     const text = payload?.['text'] as string;
@@ -124,16 +169,18 @@ describe('TelegramBridge#sendQuestionNotification', () => {
     expect(text).toContain('Which approach &lt;should&gt; we take?');
   });
 
-  it('renders ALL entries for a multi-question case, not just questions[0]', async () => {
+  it('renders ALL entries for a multi-question case (>1 forces fallback even with polling enabled), not just questions[0]', async () => {
+    enablePolling();
     const { internals, apiCallSpy } = createBridge();
     const questions: QuestionInfo[] = [
       { question: 'First question text', header: 'First Header', options: [] },
       { question: 'Second question text', header: 'Second Header', options: [] },
     ];
 
-    await internals.sendQuestionNotification('s1', questions);
+    await internals.sendQuestionRequest('s1', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
+    expect(payload).not.toHaveProperty('reply_markup');
     const text = payload?.['text'] as string;
     expect(text).toContain('First Header');
     expect(text).toContain('First question text');
@@ -150,12 +197,12 @@ describe('TelegramBridge#sendQuestionNotification', () => {
       { question: 'Same question text', header: 'Same Header', options: [] },
     ];
 
-    // If sendQuestionNotification called sendMessage(text) without the 3rd
+    // If the fallback branch called sendMessage(text) without the 3rd
     // `skipDedup: true` argument (like sendSessionIdle/sendTodosComplete
     // do), the dedup layer would silently swallow this second identical
     // call and apiCall would only fire once.
-    await internals.sendQuestionNotification('s1', questions);
-    await internals.sendQuestionNotification('s1', questions);
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'req1', questions);
 
     const sendMessageCalls = apiCallSpy.mock.calls.filter(([method]) => method === 'sendMessage');
     expect(sendMessageCalls).toHaveLength(2);
@@ -170,7 +217,7 @@ describe('TelegramBridge#sendQuestionNotification', () => {
       { question: 'Batch bypass check', header: 'Header', options: [] },
     ];
 
-    await internals.sendQuestionNotification('s1', questions);
+    await internals.sendQuestionRequest('s1', 'req1', questions);
 
     // If this were queued (priority: 'normal'), apiCall('sendMessage', ...)
     // would not have fired yet — it would sit in messageQueue awaiting the
@@ -179,5 +226,200 @@ describe('TelegramBridge#sendQuestionNotification', () => {
     // sendWithRateLimit path instead.
     const sendMessageCalls = apiCallSpy.mock.calls.filter(([method]) => method === 'sendMessage');
     expect(sendMessageCalls).toHaveLength(1);
+  });
+});
+
+describe('TelegramBridge#sendQuestionRequest — D9 fallback (multiple:true, custom:false, gate branch 2)', () => {
+  it('has NO keyboard and includes the multiple_custom_unsupported line, even though polling is enabled and length===1', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Pick as many as apply',
+        header: 'Multi pick',
+        options: [
+          { label: 'A', description: 'desc A' },
+          { label: 'B', description: 'desc B' },
+        ],
+        multiple: true,
+        custom: false,
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    expect(payload).not.toHaveProperty('reply_markup');
+    const text = payload?.['text'] as string;
+    expect(text).toContain(ko.question.multiple_custom_unsupported);
+  });
+});
+
+describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3)', () => {
+  it('renders one button per option (callback_data q:<key>:<index>) and a skip button (q:<key>:reject)', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [
+          { label: 'Option A', description: 'desc A' },
+          { label: 'Option B', description: 'desc B' },
+          { label: 'Option C', description: 'desc C' },
+        ],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+
+    const [key] = internals.pendingQuestions.keys();
+    const payload = findSendMessagePayload(apiCallSpy);
+    const buttons = flattenKeyboard(payload);
+    const callbackData = buttons.map((b) => b.callback_data);
+
+    expect(callbackData).toContain(`q:${key}:0`);
+    expect(callbackData).toContain(`q:${key}:1`);
+    expect(callbackData).toContain(`q:${key}:2`);
+    expect(callbackData).toContain(`q:${key}:reject`);
+  });
+
+  it('includes the custom-answer button (q:<key>:custom) when custom !== false AND allowedUserId is set', async () => {
+    enablePolling();
+    process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'] = '111111';
+    clearConfigCache();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+
+    const [key] = internals.pendingQuestions.keys();
+    const payload = findSendMessagePayload(apiCallSpy);
+    const buttons = flattenKeyboard(payload);
+    expect(buttons.map((b) => b.callback_data)).toContain(`q:${key}:custom`);
+  });
+
+  it('OMITS the custom-answer button when custom !== false but allowedUserId is NOT set', async () => {
+    enablePolling();
+    // allowedUserId deliberately left unset.
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+
+    const [key] = internals.pendingQuestions.keys();
+    const payload = findSendMessagePayload(apiCallSpy);
+    const buttons = flattenKeyboard(payload);
+    expect(buttons.map((b) => b.callback_data)).not.toContain(`q:${key}:custom`);
+  });
+
+  it('OMITS the custom-answer button when custom === false (non-D9: multiple is not true) even though allowedUserId is set', async () => {
+    enablePolling();
+    process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'] = '111111';
+    clearConfigCache();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [{ label: 'A', description: 'desc A' }],
+        multiple: false,
+        custom: false,
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+
+    const [key] = internals.pendingQuestions.keys();
+    const payload = findSendMessagePayload(apiCallSpy);
+    const buttons = flattenKeyboard(payload);
+    // Sanity: this must actually be the interactive path (keyboard present),
+    // not an accidental fall-through to the D9/branch-1 fallback.
+    expect(payload).toHaveProperty('reply_markup');
+    expect(buttons.map((b) => b.callback_data)).not.toContain(`q:${key}:custom`);
+  });
+
+  it('includes the multiple_hint line when multiple: true and custom: true', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Pick as many as apply',
+        header: 'Multi pick',
+        options: [
+          { label: 'A', description: 'desc A' },
+          { label: 'B', description: 'desc B' },
+        ],
+        multiple: true,
+        custom: true,
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    expect(payload).toHaveProperty('reply_markup');
+    const text = payload?.['text'] as string;
+    expect(text).toContain(ko.question.multiple_hint);
+  });
+
+  it('OMITS the multiple_hint line when multiple is false/undefined', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).not.toContain(ko.question.multiple_hint);
+  });
+
+  it('adds exactly one pendingQuestions entry with the correct fields after a successful interactive send', async () => {
+    enablePolling();
+    const { internals } = createBridge();
+    const options: QuestionOption[] = [
+      { label: 'A', description: 'desc A' },
+      { label: 'B', description: 'desc B' },
+    ];
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options, multiple: false, custom: true },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'req-xyz', questions);
+
+    expect(internals.pendingQuestions.size).toBe(1);
+    const [entry] = internals.pendingQuestions.values();
+    expect(entry.sessionID).toBe('s1');
+    expect(entry.requestID).toBe('req-xyz');
+    expect(entry.header).toBe('Approach');
+    expect(entry.options).toEqual(options);
+    expect(entry.multiple).toBe(false);
+    expect(entry.custom).toBe(true);
+    expect(entry.optionsMessageID).toBe(42);
+    expect(entry.forceReplyMessageID).toBeUndefined();
+    expect(typeof entry.createdAt).toBe('number');
+  });
+
+  it('shares the same nextCallbackKey counter as pendingPermissions — sequential keys across both Maps, not independently reset', async () => {
+    enablePolling();
+    const { internals } = createBridge();
+
+    await internals.sendPermissionRequest('s1', 'perm1', 'bash', {});
+    const [permissionKey] = internals.pendingPermissions.keys();
+
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
+    ];
+    await internals.sendQuestionRequest('s1', 'req1', questions);
+    const [questionKey] = internals.pendingQuestions.keys();
+
+    expect(questionKey).toBe(permissionKey + 1);
   });
 });

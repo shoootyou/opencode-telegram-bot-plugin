@@ -2,7 +2,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import type { TelegramConfig, PermissionCallbackHandler, InlineKeyboardButton, TelegramUpdate, SessionSummary, FileDiff, QuestionInfo } from './types.js';
+import type { TelegramConfig, PermissionCallbackHandler, InlineKeyboardButton, TelegramUpdate, SessionSummary, FileDiff, QuestionInfo, QuestionOption } from './types.js';
 import { t } from './i18n/index.js';
 import { getConfig } from './config.js';
 import { checkAndStore } from './dedup.js';
@@ -12,10 +12,23 @@ const LOCK_PATH = path.join(os.tmpdir(), 'opencode-telegram-bot.lock');
 const MAX_BACKOFF_MS = 60_000;
 const INITIAL_BACKOFF_MS = 5_000;
 const PENDING_PERMISSION_TTL_MS = 30 * 60 * 1000;
+const PENDING_QUESTION_TTL_MS = 30 * 60 * 1000;
 
 interface PendingPermission {
   sessionID: string;
   permissionID: string;
+  createdAt: number;
+}
+
+interface PendingQuestion {
+  sessionID: string;
+  requestID: string;
+  header: string;
+  options: QuestionOption[];
+  multiple: boolean;
+  custom: boolean;
+  optionsMessageID: number;
+  forceReplyMessageID?: number;
   createdAt: number;
 }
 
@@ -37,6 +50,7 @@ export class TelegramBridge {
   // callback_data shortening: monotonic counter -> (sessionID, permissionID)
   private nextCallbackKey = 1;
   private pendingPermissions = new Map<number, PendingPermission>();
+  private pendingQuestions = new Map<number, PendingQuestion>();
 
   private lastSendTime = 0;
   private messageQueue: QueuedMessage[] = [];
@@ -334,7 +348,88 @@ export class TelegramBridge {
     }
   }
 
-  async sendQuestionNotification(_sessionID: string, questions: QuestionInfo[]): Promise<void> {
+  async sendQuestionRequest(
+    sessionID: string,
+    requestID: string,
+    questions: QuestionInfo[]
+  ): Promise<void> {
+    const config = getConfig();
+    const lang = config.language;
+
+    // Gate branch 1: >1 questions, or polling disabled — no interactive
+    // path is possible (no listener to receive the button click), so fall
+    // back to the notify-only rendering unconditionally.
+    if (questions.length > 1 || !config.polling.enabled) {
+      const lines = this.buildQuestionFallbackLines(questions);
+      await this.sendMessage(lines.join('\n'), undefined, true);
+      return;
+    }
+
+    const question = questions[0]!;
+    const multiple = question.multiple === true;
+    const custom = question.custom !== false;
+
+    // Gate branch 2 (D9): a single question requesting multiple selections
+    // from a closed set (`custom: false` rules out the free-text escape
+    // hatch that would otherwise cover multi-select) — buttons only allow
+    // one pick, so an interactive flow here would be a structural dead end.
+    if (multiple && !custom) {
+      const lines = this.buildQuestionFallbackLines(questions);
+      lines.push(`<i>${t('question.multiple_custom_unsupported', lang)}</i>`);
+      await this.sendMessage(lines.join('\n'), undefined, true);
+      return;
+    }
+
+    // Gate branch 3: interactive path.
+    this.cleanupPendingQuestions();
+    const key = this.nextCallbackKey++;
+
+    const lines = [
+      `<b>${t('session.waiting.title', lang)}</b>`,
+      `<i>${escapeHtml(question.header)}</i>`,
+      `  ${escapeHtml(question.question)}`,
+    ];
+
+    if (multiple) {
+      lines.push(`<i>${t('question.multiple_hint', lang)}</i>`);
+    }
+
+    const optionButtons: InlineKeyboardButton[] = question.options.map((option, index) => ({
+      text: option.label,
+      callback_data: `q:${key}:${index}`,
+    }));
+
+    const keyboard: InlineKeyboardButton[][] = [
+      ...chunkButtonsByWidth(optionButtons),
+      [{ text: t('question.skip_button', lang), callback_data: `q:${key}:reject` }],
+    ];
+
+    if (custom && config.allowedUserId) {
+      keyboard.push([{ text: t('question.custom_button', lang), callback_data: `q:${key}:custom` }]);
+    }
+
+    const response = await this.apiCall<{ message_id: number }>('sendMessage', {
+      chat_id: this.chatId,
+      text: lines.join('\n'),
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: keyboard },
+    });
+
+    this.pendingQuestions.set(key, {
+      sessionID,
+      requestID,
+      header: question.header,
+      options: question.options,
+      multiple,
+      custom,
+      optionsMessageID: response.message_id,
+      createdAt: Date.now(),
+    });
+  }
+
+  // Shared by both notify-only fallback branches (gate branches 1 and 2) —
+  // identical rendering to the pre-E3 sendQuestionNotification.
+  private buildQuestionFallbackLines(questions: QuestionInfo[]): string[] {
     const lang = getConfig().language;
     const lines = [
       `<b>${t('session.waiting.title', lang)}</b>`,
@@ -348,10 +443,7 @@ export class TelegramBridge {
     lines.push('');
     lines.push(`<i>${t('session.waiting.please_respond', lang)}</i>`);
 
-    // No inlineKeyboard (2nd arg undefined) — notification-only, not
-    // interactive. skipDedup: true bypasses dedup + the batch queue, since
-    // a question blocks session execution just like a permission request.
-    await this.sendMessage(lines.join('\n'), undefined, true);
+    return lines;
   }
 
   async sendTodosComplete(_sessionID: string, todos: Array<{ content: string }>): Promise<void> {
@@ -454,6 +546,15 @@ export class TelegramBridge {
     for (const [key, pending] of this.pendingPermissions.entries()) {
       if (now - pending.createdAt > PENDING_PERMISSION_TTL_MS) {
         this.pendingPermissions.delete(key);
+      }
+    }
+  }
+
+  private cleanupPendingQuestions(): void {
+    const now = Date.now();
+    for (const [key, pending] of this.pendingQuestions.entries()) {
+      if (now - pending.createdAt > PENDING_QUESTION_TTL_MS) {
+        this.pendingQuestions.delete(key);
       }
     }
   }
@@ -605,5 +706,34 @@ function escapeHtml(text: string): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+// Groups option buttons 2-3 per row depending on label width, matching the
+// visual density used for sendPermissionRequest's fixed 3-button row.
+function chunkButtonsByWidth(
+  buttons: InlineKeyboardButton[],
+  maxPerRow = 3,
+  maxRowChars = 30
+): InlineKeyboardButton[][] {
+  const rows: InlineKeyboardButton[][] = [];
+  let currentRow: InlineKeyboardButton[] = [];
+  let currentLen = 0;
+
+  for (const button of buttons) {
+    const len = button.text.length;
+    if (currentRow.length > 0 && (currentRow.length >= maxPerRow || currentLen + len > maxRowChars)) {
+      rows.push(currentRow);
+      currentRow = [];
+      currentLen = 0;
+    }
+    currentRow.push(button);
+    currentLen += len;
+  }
+
+  if (currentRow.length > 0) {
+    rows.push(currentRow);
+  }
+
+  return rows;
 }
 

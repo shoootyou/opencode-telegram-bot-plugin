@@ -216,13 +216,14 @@ export class EventRouter {
   private async handleQuestionAsked(event: OpenCodeEvent): Promise<void> {
     if (!getConfig().notifications.question) return;
 
-    const { sessionID, questions } = event.properties as {
+    const { id, sessionID, questions } = event.properties as {
+      id: string;
       sessionID: string;
       questions: QuestionInfo[];
     };
     // No isNoiseSession filtering — a question blocks session execution
     // pending a response, the same way permission.asked does.
-    await this.telegram.sendQuestionNotification(sessionID, questions);
+    await this.telegram.sendQuestionRequest(sessionID, id, questions);
   }
 
   private async handleTodoUpdated(event: OpenCodeEvent): Promise<void> {
