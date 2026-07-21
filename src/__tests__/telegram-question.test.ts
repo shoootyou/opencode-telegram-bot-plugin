@@ -119,15 +119,46 @@ function enablePolling(): void {
   clearConfigCache();
 }
 
+// Full-snapshot + restore-diff isolation, backported from config.test.ts (E6 audit
+// finding, round 1, LOW/Shin): the prior ad-hoc "delete a fixed list of vars by hand"
+// approach in beforeEach/afterEach missed OPENCODE_TELEGRAM_ALLOWED_USER_ID, so a
+// shell-exported value (e.g. a real bot's .env sourced into the dev shell, or
+// `OPENCODE_TELEGRAM_ALLOWED_USER_ID=999999 vitest ...`) leaked into tests that assert
+// the "no allowedUserId configured" default (e.g. the custom-button-omitted case),
+// producing false failures unrelated to what those tests actually validate. Snapshot
+// captures every OPENCODE_TELEGRAM_* var present at file-load time; restoreEnv below
+// diffs against it and additionally sweeps any NEW OPENCODE_TELEGRAM_* key a test may
+// have introduced mid-run (config.test.ts's own diff loop only covers keys that existed
+// in its snapshot — this closes that gap for this file).
+const originalEnv = { ...process.env };
+
+function restoreEnv(): void {
+  const keys = new Set([
+    ...Object.keys(process.env).filter((k) => k.startsWith('OPENCODE_TELEGRAM_')),
+    ...Object.keys(originalEnv).filter((k) => k.startsWith('OPENCODE_TELEGRAM_')),
+  ]);
+  for (const key of keys) {
+    if (process.env[key] !== originalEnv[key]) {
+      if (originalEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = originalEnv[key];
+      }
+    }
+  }
+}
+
 beforeEach(() => {
   clearConfigCache();
   // Guard against shell-exported OPENCODE_TELEGRAM_* vars (e.g. a real bot's
   // .env sourced into the dev shell) leaking into the very first test. Tests
-  // rely on the factory defaults (language: 'ko', polling.enabled: false)
-  // unless a test opts in explicitly (see enablePolling() below) — mirrors
-  // the delete-before-read pattern config.test.ts uses per-test.
+  // rely on the factory defaults (language: 'ko', polling.enabled: false,
+  // allowedUserId: unset) unless a test opts in explicitly (see enablePolling()
+  // below, or an explicit assignment) — mirrors the delete-before-read pattern
+  // config.test.ts uses per-test.
   delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
   delete process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'];
+  delete process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'];
   // Rate limiting is orthogonal to what this file validates (notification
   // content + skipDedup/no-keyboard wiring) — disable it so multi-call
   // tests don't block on the real 5s default minIntervalMs.
@@ -136,12 +167,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearConfigCache();
-  delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
-  delete process.env['OPENCODE_TELEGRAM_RATE_LIMIT_ENABLED'];
-  delete process.env['OPENCODE_TELEGRAM_DEDUP_ENABLED'];
-  delete process.env['OPENCODE_TELEGRAM_BATCH_ENABLED'];
-  delete process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'];
-  delete process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'];
+  restoreEnv();
   vi.restoreAllMocks();
 });
 

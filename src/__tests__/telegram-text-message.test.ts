@@ -59,7 +59,7 @@
  *   (TelegramPluginConfig.question.maxAnswerLength [to add]), plan
  *   .yui-soul/plans/wip/176-telegram-question-reply/e5-text-message-correlation.md
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { TelegramBridge } from '../telegram.js';
 import { clearConfigCache } from '../config.js';
 import { ko } from '../i18n/ko.js';
@@ -197,11 +197,54 @@ async function invokeHandleTextMessage(
   await internals.handleTextMessage(update);
 }
 
+// Full-snapshot + restore-diff isolation, backported from config.test.ts (E6 audit
+// finding, round 1, LOW/Shin — the same gap already fixed in telegram-question.test.ts
+// and telegram-callback.test.ts). The prior approach only reset a fixed list of vars
+// (LANGUAGE, ALLOWED_USER_ID, QUESTION_MAX_ANSWER_LENGTH) in afterEach, and only some
+// individual tests re-cleared ALLOWED_USER_ID in their own body (e.g. case 1) — case 2
+// (and others) had no such guard, so a shell-exported OPENCODE_TELEGRAM_ALLOWED_USER_ID
+// (e.g. `OPENCODE_TELEGRAM_ALLOWED_USER_ID=999999 vitest ... -t "case 2"`) leaked into
+// its D10 allowlist check and produced a false failure unrelated to what the test
+// actually validates (comma-split parsing), because the fixture's default `from.id`
+// (111111) would then mismatch the shell-supplied allowlist. Reproduced before this fix
+// (isolated `-t "case 2"` run under that env var: FAIL, 0 calls to
+// questionCallbackHandler) and confirmed passing after it. Snapshot captures every
+// OPENCODE_TELEGRAM_* var present at file-load time; restoreEnv diffs against it AND
+// sweeps any NEW OPENCODE_TELEGRAM_* key a test introduced mid-run; beforeEach clears
+// the config cache and deletes every OPENCODE_TELEGRAM_* key before EACH test (not just
+// after), so no test can inherit a leftover/leaked value from the shell or a prior test.
+const originalEnv = { ...process.env };
+
+function restoreEnv(): void {
+  const keys = new Set([
+    ...Object.keys(process.env).filter((k) => k.startsWith('OPENCODE_TELEGRAM_')),
+    ...Object.keys(originalEnv).filter((k) => k.startsWith('OPENCODE_TELEGRAM_')),
+  ]);
+  for (const key of keys) {
+    if (process.env[key] !== originalEnv[key]) {
+      if (originalEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = originalEnv[key];
+      }
+    }
+  }
+}
+
+beforeEach(() => {
+  clearConfigCache();
+  // Factory defaults (language: 'ko', allowedUserId: unset, question.maxAnswerLength:
+  // 2000) unless a test opts in explicitly via an assignment of its own.
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('OPENCODE_TELEGRAM_')) {
+      delete process.env[key];
+    }
+  }
+});
+
 afterEach(() => {
   clearConfigCache();
-  delete process.env['OPENCODE_TELEGRAM_LANGUAGE'];
-  delete process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'];
-  delete process.env['OPENCODE_TELEGRAM_QUESTION_MAX_ANSWER_LENGTH'];
+  restoreEnv();
   vi.restoreAllMocks();
 });
 
