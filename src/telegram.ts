@@ -421,8 +421,22 @@ export class TelegramBridge {
     action: { type: 'answer'; answers: string[][] } | { type: 'reject' },
     ackText: string
   ): Promise<void> {
+    // Group 12/13 (E6 audit round 1 remediation, MEDIUM/Shin): mirrors the `custom`
+    // branch's guard above — without this, `this.questionCallbackHandler?.(...)` is a
+    // silent no-op when no handler is registered, and execution falls through to the
+    // success path unconditionally (deletes the entry, acks with ackText as if the
+    // never-invoked handler had actually succeeded). Shared by both option-select and
+    // skip, so a single guard here covers both sub-paths.
+    if (!this.questionCallbackHandler) {
+      await this.apiCall('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: 'No handler available',
+      });
+      return;
+    }
+
     try {
-      await this.questionCallbackHandler?.(pending.sessionID, pending.requestID, action);
+      await this.questionCallbackHandler(pending.sessionID, pending.requestID, action);
       this.pendingQuestions.delete(key);
 
       await this.apiCall('answerCallbackQuery', {

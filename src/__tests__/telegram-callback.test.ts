@@ -39,6 +39,14 @@
  *     permission path's error-retains-entry precedent — must be asserted explicitly).
  *   - `q:` custom-trigger → handler untouched, entry untouched except `forceReplyMessageID`;
  *     sent payload uses `force_reply`, not `inline_keyboard`.
+ *   - [Groups 12-13, extends group 11] The same null-handler guard gap covered by group
+ *     11 for the `custom` branch also applies to `resolveQuestionAction` (shared by
+ *     option-select and skip): `this.questionCallbackHandler?.(...)` is an unguarded
+ *     optional-chain call, so a never-registered handler silently no-ops and execution
+ *     falls through to the success path — deleting the `pendingQuestions` entry and
+ *     acking with the option label / skip text as if the handler had actually
+ *     succeeded. `resolveQuestionAction` must gain an explicit
+ *     `if (!this.questionCallbackHandler)` guard, mirroring group 11's fix for `custom`.
  *   - [E6 audit round 1 remediation, groups 8-11] `q:` custom-trigger MUST: (8) escape
  *     `pending.header` with the existing `escapeHtml()` util before interpolating it into
  *     the `force_reply` prompt text (parse_mode: 'HTML'); (9) wrap its `apiCall`
@@ -686,5 +694,70 @@ describe('TelegramBridge#handleCallbackQuery — q: question callbacks [NEW, E4]
     // ever resolve the answer it would go on to collect.
     expect(findApiCallPayload(apiCallSpy, 'sendMessage')).toBeUndefined();
     expect(internals.pendingQuestions.get(key)?.forceReplyMessageID).toBeUndefined();
+  });
+
+  // Group 12 [NEW, extends the Group 11 finding to resolveQuestionAction — MEDIUM/Shin]:
+  // Group 11 only covered the `custom` branch's own explicit null-handler guard.
+  // `resolveQuestionAction` (shared by option-select and skip) has NO equivalent guard —
+  // it calls `this.questionCallbackHandler?.(...)` with optional chaining, which is a
+  // silent no-op when the handler was never registered. Execution then falls through to
+  // the success path unconditionally: the pendingQuestions entry is deleted and the ack
+  // toast carries the option label as if the (never-invoked) handler had actually
+  // succeeded. A bridge with a registered permission handler but no registered question
+  // handler must NOT be able to "resolve" a question this way.
+  it('RED (MEDIUM): option select with questionCallbackHandler never registered — does NOT delete the pendingQuestions entry and does NOT ack with the option label as a false success', async () => {
+    const bridge = new TelegramBridge({ botToken: 'test-token', chatId: 'test-chat-id' });
+    const internals = bridge as unknown as TelegramBridgeInternals;
+    const apiCallSpy = createQuestionApiCallSpy(internals);
+    // Permission handler IS registered (this is what today's outer guard actually
+    // checks). questionCallbackHandler deliberately is NEVER registered (no
+    // onQuestionCallback call at all) — this is the exact gap this finding documents.
+    bridge.onPermissionCallback(vi.fn());
+
+    const key = 24;
+    internals.pendingQuestions.set(key, makePendingQuestion());
+
+    await internals.handleCallbackQuery(makeQuestionUpdate(key, '0', 999));
+
+    const ackText = findApiCallPayload(apiCallSpy, 'answerCallbackQuery')?.['text'];
+    // Today's bug: optional chaining on `this.questionCallbackHandler?.(...)` silently
+    // no-ops, then falls through to the success path — the ack comes back as the
+    // option label ('Option A'), not an error.
+    expect(ackText).not.toBe('Option A');
+    expect(ackText).toMatch(/no handler|unavailable|not available/i);
+    // The entry must survive — today's bug unconditionally deletes it even though the
+    // handler was never actually invoked.
+    expect(internals.pendingQuestions.has(key)).toBe(true);
+    // Must not proceed to edit the message as if the answer had been recorded.
+    expect(findApiCallPayload(apiCallSpy, 'editMessageText')).toBeUndefined();
+  });
+
+  // Group 13: same gap as Group 12, mirrored for the skip (`reject`) action, which
+  // shares the same `resolveQuestionAction` code path.
+  it('RED (MEDIUM): skip with questionCallbackHandler never registered — does NOT delete the pendingQuestions entry and does NOT ack with the skipped-confirmation text as a false success', async () => {
+    const bridge = new TelegramBridge({ botToken: 'test-token', chatId: 'test-chat-id' });
+    const internals = bridge as unknown as TelegramBridgeInternals;
+    const apiCallSpy = createQuestionApiCallSpy(internals);
+    // Permission handler IS registered (this is what today's outer guard actually
+    // checks). questionCallbackHandler deliberately is NEVER registered (no
+    // onQuestionCallback call at all) — this is the exact gap this finding documents.
+    bridge.onPermissionCallback(vi.fn());
+
+    const key = 25;
+    internals.pendingQuestions.set(key, makePendingQuestion());
+
+    await internals.handleCallbackQuery(makeQuestionUpdate(key, 'reject', 999));
+
+    const ackText = findApiCallPayload(apiCallSpy, 'answerCallbackQuery')?.['text'];
+    // Today's bug: optional chaining on `this.questionCallbackHandler?.(...)` silently
+    // no-ops, then falls through to the success path — the ack comes back as
+    // ko.question.skipped, not an error.
+    expect(ackText).not.toBe(ko.question.skipped);
+    expect(ackText).toMatch(/no handler|unavailable|not available/i);
+    // The entry must survive — today's bug unconditionally deletes it even though the
+    // handler was never actually invoked.
+    expect(internals.pendingQuestions.has(key)).toBe(true);
+    // Must not proceed to edit the message as if the skip had been recorded.
+    expect(findApiCallPayload(apiCallSpy, 'editMessageText')).toBeUndefined();
   });
 });
