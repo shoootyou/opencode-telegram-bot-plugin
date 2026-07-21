@@ -97,6 +97,11 @@ beforeEach(() => {
   // in this file don't get silently swallowed by the dedup layer.
   process.env['OPENCODE_TELEGRAM_DEDUP_ENABLED'] = 'false';
   process.env['OPENCODE_TELEGRAM_RATE_LIMIT_ENABLED'] = 'false';
+  // Batch is enabled by default and queues sendMessage calls behind a real
+  // 5s setTimeout instead of invoking apiCall synchronously (sendTodosComplete/
+  // sendSubtaskStarted call sendMessage without skipDedup: true — preexisting
+  // behavior, unrelated to this plan). Disable so apiCallSpy sees the call.
+  process.env['OPENCODE_TELEGRAM_BATCH_ENABLED'] = 'false';
 });
 
 afterEach(() => {
