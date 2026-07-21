@@ -31,6 +31,18 @@ export const ko = {
     waiting_for_approval: "승인을 기다리고 있습니다...",
     respond_in_app: "💡 OpenCode에서 응답해 주세요",
   },
+  question: {
+    custom_button: "✍️ 직접 답변 작성",
+    skip_button: "✖ 건너뛰기",
+    skipped: "⏭️ 건너뛰었습니다",
+    multiple_hint: "버튼을 하나 선택하거나, 쉼표로 구분해 여러 항목을 답변으로 입력해 주세요",
+    type_your_answer: "다음 질문에 대한 답변을 입력해 주세요: N",
+    answer_too_long:
+      "답변이 너무 깁니다 (최대 N자) — 이 오류 메시지가 아닌 위의 원본 질문 메시지에 답장하여 다시 시도해 주세요",
+    expired: "이 질문은 만료되었습니다",
+    multiple_custom_unsupported:
+      "이 질문은 자유 응답이 비활성화된 다중 선택 항목이 필요하지만, 텔레그램에서는 아직 이 흐름을 지원하지 않습니다 — 앱에서 응답해 주세요",
+  },
   todos: {
     title: "📋 작업 진행 현황",
     completed: "완료된 작업",

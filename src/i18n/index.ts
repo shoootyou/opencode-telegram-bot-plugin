@@ -36,6 +36,16 @@ export interface TranslationMessages {
     waiting_for_approval: string;
     respond_in_app: string;
   };
+  question: {
+    custom_button: string;
+    skip_button: string;
+    skipped: string;
+    multiple_hint: string;
+    type_your_answer: string;
+    answer_too_long: string;
+    expired: string;
+    multiple_custom_unsupported: string;
+  };
   todos: {
     title: string;
     completed: string;

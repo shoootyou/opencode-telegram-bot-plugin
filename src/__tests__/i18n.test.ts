@@ -28,6 +28,18 @@ describe("i18n module", () => {
         expect(t("permission.reject", "ko")).toBe("❌ 거부합니다");
       });
 
+      it("should return Korean question.custom_button", () => {
+        expect(t("question.custom_button", "ko")).toBe("✍️ 직접 답변 작성");
+      });
+
+      it("should return Korean question.skip_button", () => {
+        expect(t("question.skip_button", "ko")).toBe("✖ 건너뛰기");
+      });
+
+      it("should return Korean question.expired", () => {
+        expect(t("question.expired", "ko")).toBe("이 질문은 만료되었습니다");
+      });
+
       it("should return Korean todos.title", () => {
         expect(t("todos.title", "ko")).toBe("📋 작업 진행 현황");
       });
@@ -72,6 +84,18 @@ describe("i18n module", () => {
 
       it("should return English permission.always", () => {
         expect(t("permission.always", "en")).toBe("✅ Always Approve");
+      });
+
+      it("should return English question.custom_button", () => {
+        expect(t("question.custom_button", "en")).toBe("✍️ Type your own answer");
+      });
+
+      it("should return English question.skip_button", () => {
+        expect(t("question.skip_button", "en")).toBe("✖ Skip");
+      });
+
+      it("should return English question.expired", () => {
+        expect(t("question.expired", "en")).toBe("This question expired");
       });
 
       it("should return English todos.title", () => {

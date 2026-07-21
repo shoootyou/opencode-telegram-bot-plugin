@@ -31,6 +31,18 @@ export const en = {
     waiting_for_approval: "Waiting for approval...",
     respond_in_app: "💡 Please respond in OpenCode",
   },
+  question: {
+    custom_button: "✍️ Type your own answer",
+    skip_button: "✖ Skip",
+    skipped: "⏭️ Skipped",
+    multiple_hint: "You can tap one button, or reply with several options separated by commas",
+    type_your_answer: "Write your answer for: N",
+    answer_too_long:
+      "Answer too long (max N characters) — reply to the original question message above (not to this error) to retry",
+    expired: "This question expired",
+    multiple_custom_unsupported:
+      "This question needs multiple closed-option selections with free-text disabled, which Telegram doesn't support in this flow yet — please respond in the app",
+  },
   todos: {
     title: "📋 Task Progress",
     completed: "Completed",
