@@ -1,6 +1,6 @@
 /**
  * @spec-handoff
- * @interface EventRouter.handleEvent(event: PermissionAskedEvent): Promise<void>
+ * @interface EventRouter.handleEvent(event: PermissionAskedEvent | QuestionAskedEvent): Promise<void>
  * @behavior
  *   - Routes `event.type === 'permission.asked'` (NOT the non-existent
  *     'permission.updated') to the permission handler.
@@ -9,9 +9,26 @@
  *     the real anomalyco/opencode `permission.asked` payload.
  *   - Forwards to `telegram.sendPermissionRequest(sessionID, id, permission, metadata)`
  *     — 3rd param renamed `title` -> `permission`.
+ *   - [NEW, E9] Routes `event.type === 'question.asked'` to a new private
+ *     `handleQuestionAsked` handler (no `case` for it exists on the
+ *     unpatched switch — it silently falls to the implicit no-op default).
+ *     Reads `event.properties.sessionID` / `event.properties.questions`
+ *     (array; `id` and `tool` are present on the real payload but unused by
+ *     this notification-only handler) and forwards to
+ *     `telegram.sendQuestionNotification(sessionID, questions)`.
+ *   - [NEW, E9] `question.asked` routing is gated by
+ *     `getConfig().notifications.question` (env `OPENCODE_TELEGRAM_NOTIFY_QUESTION`,
+ *     default `true`) but is NOT filtered by `isNoiseSession` — mirrors
+ *     `handlePermissionAsked`'s pattern exactly, unlike the todo/subtask/error/idle
+ *     handlers which do apply the noise filter. A `question.asked` event blocks
+ *     session execution pending a response, so it is never noise regardless of
+ *     the session's title-based classification.
  * @edge-cases
  *   - `OPENCODE_TELEGRAM_NOTIFY_PERMISSION=false` -> sendPermissionRequest not called.
- * @see ../router.ts, ../types.ts (PermissionAskedEvent), ../telegram.ts
+ *   - `OPENCODE_TELEGRAM_NOTIFY_QUESTION=false` -> sendQuestionNotification not called.
+ *   - `OPENCODE_TELEGRAM_NOTIFY_QUESTION` unset (default true) -> sendQuestionNotification
+ *     called once with `(sessionID, questions)` — no noise-session gating applied.
+ * @see ../router.ts, ../types.ts (PermissionAskedEvent, QuestionAskedEvent), ../telegram.ts
  *
  * Why arg-value assertions matter here (not just call-count): the original
  * bug was a silent field-mapping failure — `event.properties.title` doesn't
@@ -24,7 +41,13 @@
  * fixed but the field name is not, a count-only test would go green while
  * users still see broken/blank permission messages in Telegram. Asserting
  * the exact argument tuple with `toHaveBeenCalledWith(...)` is the only way
- * this regression class gets caught.
+ * this regression class gets caught. The same discipline applies to the new
+ * `question.asked` case: `toHaveBeenCalledWith('s1', questionsArray)`, not
+ * just `toHaveBeenCalledTimes(1)`, since the currently-missing `case` means
+ * ANY assertion on `sendQuestionNotification` is red today — a count-only
+ * test would go green the moment a `case 'question.asked':` is added even if
+ * it forwarded the wrong fields (e.g. `event.properties.id` instead of
+ * `questions`).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { EventRouter } from '../router.js';
@@ -43,11 +66,32 @@ function makePermissionEvent() {
   };
 }
 
+function makeQuestionEvent() {
+  return {
+    type: 'question.asked',
+    properties: {
+      id: 'que_1',
+      sessionID: 's1',
+      questions: [
+        {
+          question: 'Which approach?',
+          header: 'Approach',
+          options: [
+            { label: 'A', description: 'desc A' },
+            { label: 'B', description: 'desc B' },
+          ],
+        },
+      ],
+    },
+  };
+}
+
 afterEach(() => {
   clearConfigCache();
   delete process.env['OPENCODE_TELEGRAM_NOTIFY_PERMISSION'];
   delete process.env['OPENCODE_TELEGRAM_NOTIFY_SESSION'];
   delete process.env['OPENCODE_TELEGRAM_IDLE_MIN_BUSY_MS'];
+  delete process.env['OPENCODE_TELEGRAM_NOTIFY_QUESTION'];
   vi.useRealTimers();
 });
 
@@ -79,6 +123,64 @@ describe('EventRouter permission notification toggle', () => {
     // Value assertion, not just count: proves the 'permission' field is read
     // (not the non-existent 'title' field) and forwarded as the 3rd arg.
     expect(sendPermissionRequest).toHaveBeenCalledWith('s1', 'p1', 'bash', {});
+  });
+});
+
+describe('EventRouter question notification toggle', () => {
+  it('does not send question notification when OPENCODE_TELEGRAM_NOTIFY_QUESTION=false', async () => {
+    process.env['OPENCODE_TELEGRAM_NOTIFY_QUESTION'] = 'false';
+
+    const sendQuestionNotification = vi.fn(async () => {});
+    const telegram = { sendQuestionNotification } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    await router.handleEvent(makeQuestionEvent());
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendQuestionNotification).not.toHaveBeenCalled();
+  });
+
+  it('sends question notification when OPENCODE_TELEGRAM_NOTIFY_QUESTION is unset (default true)', async () => {
+    // Deliberately left unset — the spec requires this flag to default to
+    // `true` (unlike todo/subtask), so routing must fire without setting
+    // the env var at all.
+    delete process.env['OPENCODE_TELEGRAM_NOTIFY_QUESTION'];
+
+    const sendQuestionNotification = vi.fn(async () => {});
+    const telegram = { sendQuestionNotification } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    const event = makeQuestionEvent();
+    await router.handleEvent(event);
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendQuestionNotification).toHaveBeenCalledTimes(1);
+    // Value assertion, not just count: proves 'sessionID' and 'questions' are
+    // read from event.properties and forwarded as-is (2 positional args, NOT
+    // the 'id'/'tool' fields, which this notification-only handler must not
+    // thread through per spec).
+    expect(sendQuestionNotification).toHaveBeenCalledWith('s1', event.properties.questions);
+  });
+
+  it('sends question notification for a noise-classified session (no isNoiseSession filtering, unlike todo/subtask/error/idle)', async () => {
+    delete process.env['OPENCODE_TELEGRAM_NOTIFY_QUESTION'];
+
+    const sendQuestionNotification = vi.fn(async () => {});
+    const telegram = { sendQuestionNotification } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    // Register a title that isNoiseSession() would classify as noise
+    // (subagent pattern) — todo/subtask/error/idle handlers would suppress
+    // notification for this session; question.asked must NOT.
+    await router.handleEvent({
+      type: 'session.created',
+      properties: { info: { id: 's1', title: 'Fix bug (@subagent)' } },
+    });
+
+    await router.handleEvent(makeQuestionEvent());
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendQuestionNotification).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -2,7 +2,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import type { TelegramConfig, PermissionCallbackHandler, InlineKeyboardButton, TelegramUpdate, SessionSummary, FileDiff } from './types.js';
+import type { TelegramConfig, PermissionCallbackHandler, InlineKeyboardButton, TelegramUpdate, SessionSummary, FileDiff, QuestionInfo } from './types.js';
 import { t } from './i18n/index.js';
 import { getConfig } from './config.js';
 import { checkAndStore } from './dedup.js';
@@ -332,6 +332,26 @@ export class TelegramBridge {
       lines.push(`<i>${t('permission.respond_in_app', lang)}</i>`);
       await this.sendMessage(lines.join('\n'), undefined, true);
     }
+  }
+
+  async sendQuestionNotification(_sessionID: string, questions: QuestionInfo[]): Promise<void> {
+    const lang = getConfig().language;
+    const lines = [
+      `<b>${t('session.waiting.title', lang)}</b>`,
+    ];
+
+    for (const question of questions) {
+      lines.push(`<i>${escapeHtml(question.header)}</i>`);
+      lines.push(`  ${escapeHtml(question.question)}`);
+    }
+
+    lines.push('');
+    lines.push(`<i>${t('session.waiting.please_respond', lang)}</i>`);
+
+    // No inlineKeyboard (2nd arg undefined) — notification-only, not
+    // interactive. skipDedup: true bypasses dedup + the batch queue, since
+    // a question blocks session execution just like a permission request.
+    await this.sendMessage(lines.join('\n'), undefined, true);
   }
 
   async sendTodosComplete(_sessionID: string, todos: Array<{ content: string }>): Promise<void> {

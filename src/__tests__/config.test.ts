@@ -40,6 +40,15 @@ describe('config', () => {
       expect(config.notifications.permission).toBe(true);
     });
 
+    it('should return default notifications.question as true', () => {
+      // Unlike todo/subtask (default false), question.asked notification is
+      // the explicit fix for a reported gap (E9) — it must default to true
+      // out-of-the-box, mirroring permission's default, not todo/subtask's.
+      delete process.env['OPENCODE_TELEGRAM_NOTIFY_QUESTION'];
+      const config = getConfig();
+      expect(config.notifications.question).toBe(true);
+    });
+
     it('should return default notifications.todo as false', () => {
       delete process.env['OPENCODE_TELEGRAM_NOTIFY_TODO'];
       const config = getConfig();

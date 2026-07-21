@@ -144,3 +144,26 @@ export interface SessionErrorEvent extends OpenCodeEvent {
     };
   };
 }
+
+export interface QuestionOption {
+  label: string;
+  description: string;
+}
+
+export interface QuestionInfo {
+  question: string;
+  header: string;
+  options: QuestionOption[];
+  multiple?: boolean;
+  custom?: boolean;
+}
+
+export interface QuestionAskedEvent extends OpenCodeEvent {
+  type: 'question.asked';
+  properties: {
+    id: string;
+    sessionID: string;
+    questions: QuestionInfo[];
+    tool?: { messageID: string; callID: string };
+  };
+}

@@ -7,6 +7,7 @@ export interface TelegramPluginConfig {
   notifications: {
     session: boolean;
     permission: boolean;
+    question: boolean;
     todo: boolean;
     subtask: boolean;
     error: boolean;
@@ -42,6 +43,7 @@ const DEFAULT_CONFIG: TelegramPluginConfig = {
   notifications: {
     session: true,
     permission: true,
+    question: true, // explicit fix for a reported gap — notify out-of-the-box
     todo: false,
     subtask: false,
     error: true,
@@ -112,6 +114,7 @@ export function getConfig(): TelegramPluginConfig {
     notifications: {
       session: parseBoolean(process.env['OPENCODE_TELEGRAM_NOTIFY_SESSION'], DEFAULT_CONFIG.notifications.session),
       permission: parseBoolean(process.env['OPENCODE_TELEGRAM_NOTIFY_PERMISSION'], DEFAULT_CONFIG.notifications.permission),
+      question: parseBoolean(process.env['OPENCODE_TELEGRAM_NOTIFY_QUESTION'], DEFAULT_CONFIG.notifications.question),
       todo: parseBoolean(process.env['OPENCODE_TELEGRAM_NOTIFY_TODO'], DEFAULT_CONFIG.notifications.todo),
       subtask: parseBoolean(process.env['OPENCODE_TELEGRAM_NOTIFY_SUBTASK'], DEFAULT_CONFIG.notifications.subtask),
       error: parseBoolean(process.env['OPENCODE_TELEGRAM_NOTIFY_ERROR'], DEFAULT_CONFIG.notifications.error),

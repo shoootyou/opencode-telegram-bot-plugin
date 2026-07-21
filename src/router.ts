@@ -1,4 +1,4 @@
-import type { OpenCodeEvent, SessionState, SessionSummary, FileDiff } from './types.js';
+import type { OpenCodeEvent, SessionState, SessionSummary, FileDiff, QuestionInfo } from './types.js';
 import { TelegramBridge } from './telegram.js';
 import { getConfig } from './config.js';
 
@@ -53,6 +53,9 @@ export class EventRouter {
         break;
       case 'permission.asked':
         await this.handlePermissionAsked(event);
+        break;
+      case 'question.asked':
+        await this.handleQuestionAsked(event);
         break;
       case 'todo.updated':
         await this.handleTodoUpdated(event);
@@ -208,6 +211,18 @@ export class EventRouter {
       metadata: Record<string, unknown>;
     };
     await this.telegram.sendPermissionRequest(perm.sessionID, perm.id, perm.permission, perm.metadata);
+  }
+
+  private async handleQuestionAsked(event: OpenCodeEvent): Promise<void> {
+    if (!getConfig().notifications.question) return;
+
+    const { sessionID, questions } = event.properties as {
+      sessionID: string;
+      questions: QuestionInfo[];
+    };
+    // No isNoiseSession filtering — a question blocks session execution
+    // pending a response, the same way permission.asked does.
+    await this.telegram.sendQuestionNotification(sessionID, questions);
   }
 
   private async handleTodoUpdated(event: OpenCodeEvent): Promise<void> {
