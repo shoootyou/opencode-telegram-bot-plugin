@@ -610,6 +610,7 @@ export class TelegramBridge {
 
   async sendPermissionRequest(
     sessionID: string,
+    sessionTitle: string,
     permissionID: string,
     permission: string,
     metadata: Record<string, unknown>
@@ -618,6 +619,7 @@ export class TelegramBridge {
     const lang = config.language;
     const lines = [
       `<b>${t('permission.title', lang)}</b>`,
+      `<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`,
     ];
 
     lines.push(`<i>${t('permission.action', lang)}:</i>`);
@@ -655,6 +657,7 @@ export class TelegramBridge {
 
   async sendQuestionRequest(
     sessionID: string,
+    sessionTitle: string,
     requestID: string,
     questions: QuestionInfo[]
   ): Promise<void> {
@@ -665,7 +668,7 @@ export class TelegramBridge {
     // path is possible (no listener to receive the button click), so fall
     // back to the notify-only rendering unconditionally.
     if (questions.length > 1 || !config.polling.enabled) {
-      const lines = this.buildQuestionFallbackLines(questions);
+      const lines = this.buildQuestionFallbackLines(questions, sessionTitle);
       await this.sendMessage(lines.join('\n'), undefined, true);
       return;
     }
@@ -679,7 +682,7 @@ export class TelegramBridge {
     // hatch that would otherwise cover multi-select) — buttons only allow
     // one pick, so an interactive flow here would be a structural dead end.
     if (multiple && !custom) {
-      const lines = this.buildQuestionFallbackLines(questions);
+      const lines = this.buildQuestionFallbackLines(questions, sessionTitle);
       lines.push(`<i>${t('question.multiple_custom_unsupported', lang)}</i>`);
       await this.sendMessage(lines.join('\n'), undefined, true);
       return;
@@ -691,6 +694,7 @@ export class TelegramBridge {
 
     const lines = [
       `<b>${t('session.waiting.title', lang)}</b>`,
+      `<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`,
       `<i>${escapeHtml(question.header)}</i>`,
       `  ${escapeHtml(question.question)}`,
     ];
@@ -734,10 +738,11 @@ export class TelegramBridge {
 
   // Shared by both notify-only fallback branches (gate branches 1 and 2) —
   // identical rendering to the pre-E3 sendQuestionNotification.
-  private buildQuestionFallbackLines(questions: QuestionInfo[]): string[] {
+  private buildQuestionFallbackLines(questions: QuestionInfo[], sessionTitle: string): string[] {
     const lang = getConfig().language;
     const lines = [
       `<b>${t('session.waiting.title', lang)}</b>`,
+      `<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`,
     ];
 
     for (const question of questions) {
@@ -751,10 +756,11 @@ export class TelegramBridge {
     return lines;
   }
 
-  async sendTodosComplete(_sessionID: string, todos: Array<{ content: string }>): Promise<void> {
+  async sendTodosComplete(sessionID: string, sessionTitle: string, todos: Array<{ content: string }>): Promise<void> {
     const lang = getConfig().language;
     const lines = [
       `<b>${t('todos.title', lang)}</b>`,
+      `<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`,
     ];
     
     for (const todo of todos.slice(0, 10)) {
@@ -768,14 +774,21 @@ export class TelegramBridge {
     await this.sendMessage(lines.join('\n'));
   }
 
-  async sendSubtaskStarted(description: string, agent: string, prompt?: string): Promise<void> {
+  async sendSubtaskStarted(description: string, agent: string, prompt?: string, sessionTitle?: string): Promise<void> {
     const lang = getConfig().language;
     const lines = [
       `<b>${t('subtask.title', lang)}</b>`,
+    ];
+
+    if (sessionTitle) {
+      lines.push(`<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`);
+    }
+
+    lines.push(
       `<i>${t('subtask.agent', lang)}:</i> <b>${escapeHtml(agent)}</b>`,
       `<i>${t('subtask.description', lang)}:</i>`,
       `  ${escapeHtml(description)}`,
-    ];
+    );
 
     if (prompt) {
       const truncated = prompt.length > 200 ? prompt.slice(0, 200) + '...' : prompt;

@@ -21,11 +21,33 @@
  *     unlike the todo/subtask/error/idle handlers which do apply the noise filter.
  *     A `question.asked` event blocks session execution pending a response, so it
  *     is never noise regardless of the session's title-based classification.
+ *   - [E1/plan 178] `handlePermissionAsked` and `handleQuestionAsked` each resolve
+ *     `this.sessionTitles.get(sessionID) || sessionID` and pass it as the NEW 2nd
+ *     positional arg (shifting every arg after `sessionID` one slot right):
+ *     `sendPermissionRequest(sessionID, title, id, permission, metadata)`,
+ *     `sendQuestionRequest(sessionID, title, id, questions)` — same lookup/fallback
+ *     pattern `handleSessionIdle`/`handleSessionError` already use for
+ *     `sendSessionIdle`/`sendError`.
+ *   - [E1/plan 178] `handleTodoUpdated` reuses its existing `sessionTitles.get(sessionID)`
+ *     lookup (already used for `isNoiseSession`), applying `|| sessionID` only at the
+ *     `sendTodosComplete(sessionID, title, todos)` call site — the previously-unused
+ *     `_sessionID` param on `sendTodosComplete` is renamed and actually consumed.
+ *   - [E1/plan 178] `handleMessagePartUpdated` passes `sendSubtaskStarted` a new
+ *     trailing 4th arg: `sessionID ? (title || sessionID) : undefined` — when the
+ *     triggering `message.part.updated` event carries no `sessionID` at all (it's
+ *     optional on that event type), no title is resolved and `undefined` is passed
+ *     explicitly rather than omitting the argument.
  * @edge-cases
  *   - `OPENCODE_TELEGRAM_NOTIFY_PERMISSION=false` -> sendPermissionRequest not called.
  *   - `OPENCODE_TELEGRAM_NOTIFY_QUESTION=false` -> sendQuestionRequest not called.
  *   - `OPENCODE_TELEGRAM_NOTIFY_QUESTION` unset (default true) -> sendQuestionRequest
- *     called once with `(sessionID, id, questions)` — no noise-session gating applied.
+ *     called once with `(sessionID, title, id, questions)` — no noise-session gating
+ *     applied.
+ *   - Cold `sessionTitles` cache (no prior `session.created`/`session.updated` for the
+ *     sessionID) -> the resolved title falls back to the raw `sessionID` — asserted
+ *     for `sendPermissionRequest` and `sendTodosComplete` below.
+ *   - `message.part.updated` with no `sessionID` on `event.properties` ->
+ *     `sendSubtaskStarted`'s trailing title arg is `undefined`, not a stale/omitted slot.
  * @see ../router.ts, ../types.ts (PermissionAskedEvent, QuestionAskedEvent), ../telegram.ts
  *
  * Why arg-value assertions matter here (not just call-count): the original
@@ -88,6 +110,8 @@ afterEach(() => {
   delete process.env['OPENCODE_TELEGRAM_NOTIFY_SESSION'];
   delete process.env['OPENCODE_TELEGRAM_IDLE_MIN_BUSY_MS'];
   delete process.env['OPENCODE_TELEGRAM_NOTIFY_QUESTION'];
+  delete process.env['OPENCODE_TELEGRAM_NOTIFY_TODO'];
+  delete process.env['OPENCODE_TELEGRAM_NOTIFY_SUBTASK'];
   vi.useRealTimers();
 });
 
@@ -105,20 +129,45 @@ describe('EventRouter permission notification toggle', () => {
     expect(sendPermissionRequest).not.toHaveBeenCalled();
   });
 
-  it('sends permission message when OPENCODE_TELEGRAM_NOTIFY_PERMISSION=true', async () => {
+  it('sends permission message when OPENCODE_TELEGRAM_NOTIFY_PERMISSION=true, falling back to the raw sessionID as the title when sessionTitles is cold (no prior session.created/session.updated)', async () => {
     process.env['OPENCODE_TELEGRAM_NOTIFY_PERMISSION'] = 'true';
 
     const sendPermissionRequest = vi.fn(async () => {});
     const telegram = { sendPermissionRequest } as unknown as TelegramBridge;
     const router = new EventRouter(telegram);
 
+    // Deliberately no session.created/session.updated event first — the
+    // sessionTitles cache is cold for 's1', so the resolved title must fall
+    // back to the raw sessionID, identical to handleSessionIdle/handleSessionError.
     await router.handleEvent(makePermissionEvent());
     clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
 
     expect(sendPermissionRequest).toHaveBeenCalledTimes(1);
     // Value assertion, not just count: proves the 'permission' field is read
-    // (not the non-existent 'title' field) and forwarded as the 3rd arg.
-    expect(sendPermissionRequest).toHaveBeenCalledWith('s1', 'p1', 'bash', {});
+    // (not the non-existent 'title' field) and forwarded, and that the new
+    // 2nd positional `title` arg (E1/plan 178) is the cold-cache fallback.
+    expect(sendPermissionRequest).toHaveBeenCalledWith('s1', 's1', 'p1', 'bash', {});
+  });
+
+  it('resolves the cached session title (warm sessionTitles cache) and forwards it as the 2nd positional arg', async () => {
+    process.env['OPENCODE_TELEGRAM_NOTIFY_PERMISSION'] = 'true';
+
+    const sendPermissionRequest = vi.fn(async () => {});
+    const telegram = { sendPermissionRequest } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    // Warm the sessionTitles cache the same way a real session.created event
+    // would, before the permission.asked event arrives.
+    await router.handleEvent({
+      type: 'session.created',
+      properties: { info: { id: 's1', title: 'Permission Session' } },
+    });
+
+    await router.handleEvent(makePermissionEvent());
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendPermissionRequest).toHaveBeenCalledTimes(1);
+    expect(sendPermissionRequest).toHaveBeenCalledWith('s1', 'Permission Session', 'p1', 'bash', {});
   });
 });
 
@@ -136,7 +185,7 @@ describe('EventRouter question notification toggle', () => {
     expect(sendQuestionRequest).not.toHaveBeenCalled();
   });
 
-  it('sends question request when OPENCODE_TELEGRAM_NOTIFY_QUESTION is unset (default true)', async () => {
+  it('sends question request when OPENCODE_TELEGRAM_NOTIFY_QUESTION is unset (default true), resolving the cached session title as the 2nd positional arg', async () => {
     // Deliberately left unset — the spec requires this flag to default to
     // `true` (unlike todo/subtask), so routing must fire without setting
     // the env var at all.
@@ -146,16 +195,23 @@ describe('EventRouter question notification toggle', () => {
     const telegram = { sendQuestionRequest } as unknown as TelegramBridge;
     const router = new EventRouter(telegram);
 
+    // Warm the sessionTitles cache before the question.asked event arrives.
+    await router.handleEvent({
+      type: 'session.created',
+      properties: { info: { id: 's1', title: 'Question Session' } },
+    });
+
     const event = makeQuestionEvent();
     await router.handleEvent(event);
     clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
 
     expect(sendQuestionRequest).toHaveBeenCalledTimes(1);
     // Value assertion, not just count: proves 'id', 'sessionID', and
-    // 'questions' are read from event.properties and forwarded as 3
-    // positional args in the (sessionID, requestID, questions) order — NOT
+    // 'questions' are read from event.properties and forwarded as 4
+    // positional args in the (sessionID, title, requestID, questions) order
+    // (E1/plan 178 inserts the resolved title as the new 2nd arg) — NOT
     // the 'tool' field, which this handler must not thread through per spec.
-    expect(sendQuestionRequest).toHaveBeenCalledWith('s1', 'que_1', event.properties.questions);
+    expect(sendQuestionRequest).toHaveBeenCalledWith('s1', 'Question Session', 'que_1', event.properties.questions);
   });
 
   it('sends question request for a noise-classified session (no isNoiseSession filtering, unlike todo/subtask/error/idle)', async () => {
@@ -177,6 +233,128 @@ describe('EventRouter question notification toggle', () => {
     clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
 
     expect(sendQuestionRequest).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('EventRouter todo completion notification — session title threading (E1/plan 178)', () => {
+  // handleTodoUpdated had zero router-level test coverage before this plan
+  // (plan README K5) — these are the first tests exercising it at all.
+  function makeTodoEvent(sessionID = 's1') {
+    return {
+      type: 'todo.updated',
+      properties: {
+        sessionID,
+        todos: [
+          { content: 'Write the spec', status: 'completed' },
+          { content: 'Implement it', status: 'completed' },
+        ],
+      },
+    };
+  }
+
+  it('forwards the cached session title (warm sessionTitles cache) as the 2nd positional arg when all todos are completed', async () => {
+    process.env['OPENCODE_TELEGRAM_NOTIFY_TODO'] = 'true';
+
+    const sendTodosComplete = vi.fn(async () => {});
+    const telegram = { sendTodosComplete } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    await router.handleEvent({
+      type: 'session.created',
+      properties: { info: { id: 's1', title: 'Todo Session' } },
+    });
+
+    const event = makeTodoEvent();
+    await router.handleEvent(event);
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendTodosComplete).toHaveBeenCalledTimes(1);
+    // E1/plan 178: sendTodosComplete's previously-unused `_sessionID` param
+    // is renamed and actually consumed; a new `sessionTitle` 2nd positional
+    // arg carries the resolved title.
+    expect(sendTodosComplete).toHaveBeenCalledWith('s1', 'Todo Session', event.properties.todos);
+  });
+
+  it('falls back to the raw sessionID as the title when sessionTitles is cold (no prior session.created/session.updated)', async () => {
+    process.env['OPENCODE_TELEGRAM_NOTIFY_TODO'] = 'true';
+
+    const sendTodosComplete = vi.fn(async () => {});
+    const telegram = { sendTodosComplete } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    // Deliberately no session.created/session.updated event first.
+    const event = makeTodoEvent();
+    await router.handleEvent(event);
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendTodosComplete).toHaveBeenCalledTimes(1);
+    expect(sendTodosComplete).toHaveBeenCalledWith('s1', 's1', event.properties.todos);
+  });
+});
+
+describe('EventRouter subtask started notification — session title threading (E1/plan 178)', () => {
+  // handleMessagePartUpdated had zero router-level test coverage before this
+  // plan (plan README K5) — these are the first tests exercising it at all.
+  function makeSubtaskEvent(sessionID: string | undefined) {
+    return {
+      type: 'message.part.updated',
+      properties: {
+        ...(sessionID !== undefined ? { sessionID } : {}),
+        part: {
+          type: 'subtask',
+          description: 'Investigate the failing test',
+          agent: 'general',
+          prompt: 'Look into why X fails',
+        },
+      },
+    };
+  }
+
+  it('forwards the cached session title (warm sessionTitles cache) as the new trailing 4th arg when sessionID is present', async () => {
+    process.env['OPENCODE_TELEGRAM_NOTIFY_SUBTASK'] = 'true';
+
+    const sendSubtaskStarted = vi.fn(async () => {});
+    const telegram = { sendSubtaskStarted } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    await router.handleEvent({
+      type: 'session.created',
+      properties: { info: { id: 's1', title: 'Subtask Session' } },
+    });
+
+    await router.handleEvent(makeSubtaskEvent('s1'));
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendSubtaskStarted).toHaveBeenCalledTimes(1);
+    expect(sendSubtaskStarted).toHaveBeenCalledWith(
+      'Investigate the failing test',
+      'general',
+      'Look into why X fails',
+      'Subtask Session'
+    );
+  });
+
+  it('passes undefined (not a raw sessionID fallback, not an omitted arg) as the 4th arg when the event has no sessionID at all', async () => {
+    process.env['OPENCODE_TELEGRAM_NOTIFY_SUBTASK'] = 'true';
+
+    const sendSubtaskStarted = vi.fn(async () => {});
+    const telegram = { sendSubtaskStarted } as unknown as TelegramBridge;
+    const router = new EventRouter(telegram);
+
+    // message.part.updated's sessionID is optional — some subtask events
+    // never carry one. Per spec (K3), no title lookup happens in that case
+    // and the trailing arg is explicitly `undefined`, not the sessionID
+    // fallback (there IS no sessionID to fall back to here).
+    await router.handleEvent(makeSubtaskEvent(undefined));
+    clearInterval((router as unknown as { evictTimer: NodeJS.Timeout }).evictTimer);
+
+    expect(sendSubtaskStarted).toHaveBeenCalledTimes(1);
+    expect(sendSubtaskStarted).toHaveBeenCalledWith(
+      'Investigate the failing test',
+      'general',
+      'Look into why X fails',
+      undefined
+    );
   });
 });
 

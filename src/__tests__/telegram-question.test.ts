@@ -1,7 +1,21 @@
 /**
  * @spec-handoff
- * @interface TelegramBridge#sendQuestionRequest(sessionID: string, requestID: string, questions: QuestionInfo[]): Promise<void>
+ * @interface TelegramBridge#sendQuestionRequest(sessionID: string, sessionTitle: string, requestID: string, questions: QuestionInfo[]): Promise<void>
+ * @interface TelegramBridge#sendPermissionRequest(sessionID: string, sessionTitle: string, permissionID: string, permission: string, metadata: Record<string, unknown>): Promise<void>
  * @behavior
+ *   - [E1/plan 178] Both functions gained a new 2nd positional `sessionTitle: string`
+ *     param (shifting every arg after `sessionID` one slot right). Every rendering
+ *     branch — `sendQuestionRequest`'s 3 gate branches (notify-only fallback,
+ *     D9 fallback, interactive) AND `sendPermissionRequest` — renders it as a new
+ *     line using the exact `sendError`/`sendSessionIdle` reference pattern:
+ *     `<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`.
+ *     `buildQuestionFallbackLines(questions, sessionTitle)` (shared by gate branches
+ *     1 and 2) renders it right after its own `session.waiting.title` line; the
+ *     interactive path (gate branch 3) renders it right after its own
+ *     `session.waiting.title` line too — same line format, independently rendered
+ *     since gate branch 3 doesn't call the shared helper.
+ *     `sendPermissionRequest` renders it right after its `permission.title` line,
+ *     before `permission.action`.
  *   - [E3] Renamed/extended from `sendQuestionNotification` (plan `173`/E9). Implements
  *     the RFC's 4-branch gate, evaluated in this order:
  *     1. `questions.length > 1` OR `!getConfig().polling.enabled` -> notify-only fallback
@@ -71,15 +85,27 @@ interface PendingPermission {
 
 interface TelegramBridgeInternals {
   apiCall: (method: string, payload: Record<string, unknown>) => Promise<unknown>;
-  sendQuestionRequest: (sessionID: string, requestID: string, questions: QuestionInfo[]) => Promise<void>;
+  sendQuestionRequest: (
+    sessionID: string,
+    sessionTitle: string,
+    requestID: string,
+    questions: QuestionInfo[]
+  ) => Promise<void>;
   sendPermissionRequest: (
     sessionID: string,
+    sessionTitle: string,
     permissionID: string,
     permission: string,
     metadata: Record<string, unknown>
   ) => Promise<void>;
   pendingQuestions: Map<number, PendingQuestion>;
   pendingPermissions: Map<number, PendingPermission>;
+}
+
+// Mirrors the exact `sendError`/`sendSessionIdle` reference pattern (E1/plan 178
+// K4) — reused verbatim, no new i18n key or escaping helper introduced.
+function sessionTitleLine(sessionTitle: string): string {
+  return `<i>${ko.session.idle.session}:</i> <code>${sessionTitle}</code>`;
 }
 
 type ApiCallSpy = ReturnType<typeof createApiCallSpy>;
@@ -178,7 +204,7 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
       { question: 'Which approach?', header: 'Approach', options: [] },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     expect(payload).toBeDefined();
@@ -195,12 +221,47 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
       },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     const text = payload?.['text'] as string;
     expect(text).toContain('Approach &amp; Plan');
     expect(text).toContain('Which approach &lt;should&gt; we take?');
+  });
+
+  it('renders the session title line (same session.idle.session label + <code> pattern as sendError/sendSessionIdle), right after session.waiting.title', async () => {
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'My Cool Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain(sessionTitleLine('My Cool Session'));
+    // Position: right after the session.waiting.title line, per
+    // buildQuestionFallbackLines' rendering contract.
+    const lines = text.split('\n');
+    const titleIdx = lines.findIndex((l) => l.includes(ko.session.waiting.title));
+    expect(lines[titleIdx + 1]).toBe(sessionTitleLine('My Cool Session'));
+  });
+
+  it('falls back to rendering the raw sessionID as the title text when the caller passes it through unresolved (cold sessionTitles cache upstream)', async () => {
+    // sendQuestionRequest itself never touches EventRouter.sessionTitles —
+    // the cold-cache `|| sessionID` fallback happens in router.ts before
+    // this function is ever called (K2). This asserts the function renders
+    // whatever string it's given verbatim, including a raw sessionID.
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 's1', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain(sessionTitleLine('s1'));
   });
 
   it('renders ALL entries for a multi-question case (>1 forces fallback even with polling enabled), not just questions[0]', async () => {
@@ -211,7 +272,7 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
       { question: 'Second question text', header: 'Second Header', options: [] },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     expect(payload).not.toHaveProperty('reply_markup');
@@ -235,8 +296,8 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
     // `skipDedup: true` argument (like sendSessionIdle/sendTodosComplete
     // do), the dedup layer would silently swallow this second identical
     // call and apiCall would only fire once.
-    await internals.sendQuestionRequest('s1', 'req1', questions);
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const sendMessageCalls = apiCallSpy.mock.calls.filter(([method]) => method === 'sendMessage');
     expect(sendMessageCalls).toHaveLength(2);
@@ -251,7 +312,7 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
       { question: 'Batch bypass check', header: 'Header', options: [] },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     // If this were queued (priority: 'normal'), apiCall('sendMessage', ...)
     // would not have fired yet — it would sit in messageQueue awaiting the
@@ -280,12 +341,35 @@ describe('TelegramBridge#sendQuestionRequest — D9 fallback (multiple:true, cus
       },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     expect(payload).not.toHaveProperty('reply_markup');
     const text = payload?.['text'] as string;
     expect(text).toContain(ko.question.multiple_custom_unsupported);
+  });
+
+  it('renders the session title line via the same shared buildQuestionFallbackLines helper as gate branch 1', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Pick as many as apply',
+        header: 'Multi pick',
+        options: [
+          { label: 'A', description: 'desc A' },
+          { label: 'B', description: 'desc B' },
+        ],
+        multiple: true,
+        custom: false,
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'D9 Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain(sessionTitleLine('D9 Session'));
   });
 });
 
@@ -305,7 +389,7 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
       },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const [key] = internals.pendingQuestions.keys();
     const payload = findSendMessagePayload(apiCallSpy);
@@ -318,6 +402,23 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
     expect(callbackData).toContain(`q:${key}:reject`);
   });
 
+  it('renders the session title line right after session.waiting.title, independently of the shared fallback helper (gate branch 3 builds its own lines array)', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Interactive Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain(sessionTitleLine('Interactive Session'));
+    const lines = text.split('\n');
+    const titleIdx = lines.findIndex((l) => l.includes(ko.session.waiting.title));
+    expect(lines[titleIdx + 1]).toBe(sessionTitleLine('Interactive Session'));
+  });
+
   it('includes the custom-answer button (q:<key>:custom) when custom !== false AND allowedUserId is set', async () => {
     enablePolling();
     process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'] = '111111';
@@ -327,7 +428,7 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const [key] = internals.pendingQuestions.keys();
     const payload = findSendMessagePayload(apiCallSpy);
@@ -343,7 +444,7 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const [key] = internals.pendingQuestions.keys();
     const payload = findSendMessagePayload(apiCallSpy);
@@ -366,7 +467,7 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
       },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const [key] = internals.pendingQuestions.keys();
     const payload = findSendMessagePayload(apiCallSpy);
@@ -393,7 +494,7 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
       },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     expect(payload).toHaveProperty('reply_markup');
@@ -408,7 +509,7 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
     const text = payload?.['text'] as string;
@@ -426,7 +527,7 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
       { question: 'Which approach?', header: 'Approach', options, multiple: false, custom: true },
     ];
 
-    await internals.sendQuestionRequest('s1', 'req-xyz', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req-xyz', questions);
 
     expect(internals.pendingQuestions.size).toBe(1);
     const [entry] = internals.pendingQuestions.values();
@@ -445,15 +546,42 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
     enablePolling();
     const { internals } = createBridge();
 
-    await internals.sendPermissionRequest('s1', 'perm1', 'bash', {});
+    await internals.sendPermissionRequest('s1', 'Permission Session', 'perm1', 'bash', {});
     const [permissionKey] = internals.pendingPermissions.keys();
 
     const questions: QuestionInfo[] = [
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
-    await internals.sendQuestionRequest('s1', 'req1', questions);
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
     const [questionKey] = internals.pendingQuestions.keys();
 
     expect(questionKey).toBe(permissionKey + 1);
+  });
+});
+
+describe('TelegramBridge#sendPermissionRequest — session title rendering (E1/plan 178)', () => {
+  it('renders the session title line right after permission.title and before permission.action, using the same session.idle.session label + <code> pattern as sendError/sendSessionIdle', async () => {
+    const { internals, apiCallSpy } = createBridge();
+
+    await internals.sendPermissionRequest('s1', 'My Cool Session', 'perm1', 'bash', {});
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain(sessionTitleLine('My Cool Session'));
+    const lines = text.split('\n');
+    const titleIdx = lines.findIndex((l) => l.includes(ko.permission.title));
+    expect(lines[titleIdx + 1]).toBe(sessionTitleLine('My Cool Session'));
+    const actionIdx = lines.findIndex((l) => l.includes(ko.permission.action));
+    expect(actionIdx).toBeGreaterThan(titleIdx + 1);
+  });
+
+  it('falls back to rendering the raw sessionID as the title text when the caller passes it through unresolved (cold sessionTitles cache upstream)', async () => {
+    const { internals, apiCallSpy } = createBridge();
+
+    await internals.sendPermissionRequest('s1', 's1', 'perm1', 'bash', {});
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain(sessionTitleLine('s1'));
   });
 });

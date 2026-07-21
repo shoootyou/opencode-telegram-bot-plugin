@@ -210,7 +210,8 @@ export class EventRouter {
       permission: string;
       metadata: Record<string, unknown>;
     };
-    await this.telegram.sendPermissionRequest(perm.sessionID, perm.id, perm.permission, perm.metadata);
+    const sessionTitle = this.sessionTitles.get(perm.sessionID) || perm.sessionID;
+    await this.telegram.sendPermissionRequest(perm.sessionID, sessionTitle, perm.id, perm.permission, perm.metadata);
   }
 
   private async handleQuestionAsked(event: OpenCodeEvent): Promise<void> {
@@ -223,7 +224,8 @@ export class EventRouter {
     };
     // No isNoiseSession filtering — a question blocks session execution
     // pending a response, the same way permission.asked does.
-    await this.telegram.sendQuestionRequest(sessionID, id, questions);
+    const sessionTitle = this.sessionTitles.get(sessionID) || sessionID;
+    await this.telegram.sendQuestionRequest(sessionID, sessionTitle, id, questions);
   }
 
   private async handleTodoUpdated(event: OpenCodeEvent): Promise<void> {
@@ -251,7 +253,8 @@ export class EventRouter {
     if (this.isNoiseSession(sessionID, title)) return;
 
     if (allCompleted) {
-      await this.telegram.sendTodosComplete(sessionID, todos);
+      const sessionTitle = title || sessionID;
+      await this.telegram.sendTodosComplete(sessionID, sessionTitle, todos);
     }
   }
 
@@ -270,8 +273,9 @@ export class EventRouter {
       if (!getConfig().notifications.subtask) return;
 
       // Filter out subtasks from noise sessions
+      let title: string | undefined;
       if (sessionID) {
-        const title = this.sessionTitles.get(sessionID);
+        title = this.sessionTitles.get(sessionID);
         if (this.isNoiseSession(sessionID, title)) return;
       }
 
@@ -279,10 +283,12 @@ export class EventRouter {
       const agent = part.agent || '';
       if (agent.toLowerCase().includes('(@') || agent.toLowerCase().includes('subagent')) return;
 
+      const sessionTitle = sessionID ? (title || sessionID) : undefined;
       await this.telegram.sendSubtaskStarted(
         part.description || '',
         agent || 'unknown',
-        part.prompt
+        part.prompt,
+        sessionTitle
       );
     }
   }
