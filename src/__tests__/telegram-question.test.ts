@@ -25,7 +25,7 @@
  *        questions[0].custom === false` (D9) -> same fallback helper PLUS an extra line:
  *        `t('question.multiple_custom_unsupported', lang)`.
  *     3. Else -> interactive path: builds an inline keyboard (one button per
- *        `option.label`, `callback_data: q:<key>:<optionIndex>`; a skip button
+ *        option, `text: String(index + 1)`, `callback_data: q:<key>:<optionIndex>`; a skip button
  *        `callback_data: q:<key>:reject`; and, ONLY IF `questions[0].custom !== false &&
  *        getConfig().allowedUserId` is truthy, a custom-answer button
  *        `callback_data: q:<key>:custom`), sends via a DIRECT `apiCall('sendMessage', ...)`
@@ -56,8 +56,9 @@
  *     — ${escapeHtml(description)}` `` — label and description are escaped independently
  *     (never concatenated-then-escaped), literal `" — "` separator, no i18n key. Empty input
  *     -> empty array. `sendQuestionRequest`'s interactive path (gate branch 3) appends these
- *     lines to its own `lines` array (after header/question/multiple-hint, before join+send)
- *     and its `optionButtons` map switches `text: option.label` -> `text: String(index + 1)`;
+ *     lines to its own `lines` array right after header/question, BEFORE the multiple-hint
+ *     line (if any) and the final join+send, and its `optionButtons` map switches
+ *     `text: option.label` -> `text: String(index + 1)`;
  *     `callback_data: q:<key>:<index>` is UNCHANGED (answer resolution still reads
  *     `pending.options[index].label`, never button text). `buildQuestionFallbackLines` appends
  *     the same lines per question inside its existing loop, guarded to only run when
