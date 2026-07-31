@@ -697,6 +697,7 @@ export class TelegramBridge {
       `<i>${t('session.idle.session', lang)}:</i> <code>${escapeHtml(sessionTitle)}</code>`,
       `<i>${escapeHtml(question.header)}</i>`,
       `  ${escapeHtml(question.question)}`,
+      ...this.formatQuestionOptionLines(question.options),
     ];
 
     if (multiple) {
@@ -704,7 +705,7 @@ export class TelegramBridge {
     }
 
     const optionButtons: InlineKeyboardButton[] = question.options.map((option, index) => ({
-      text: option.label,
+      text: String(index + 1),
       callback_data: `q:${key}:${index}`,
     }));
 
@@ -748,12 +749,26 @@ export class TelegramBridge {
     for (const question of questions) {
       lines.push(`<i>${escapeHtml(question.header)}</i>`);
       lines.push(`  ${escapeHtml(question.question)}`);
+      if (question.options.length > 0) {
+        lines.push(...this.formatQuestionOptionLines(question.options));
+      }
     }
 
     lines.push('');
     lines.push(`<i>${t('session.waiting.please_respond', lang)}</i>`);
 
     return lines;
+  }
+
+  // [E1/plan 190] Renders one 1-indexed "N. <label> — <description>" line per
+  // option, escaping label/description independently (never concatenated
+  // first) so HTML-significant characters in either field can't bleed across
+  // the literal " — " separator or double-escape. Shared by both
+  // sendQuestionRequest's interactive path and buildQuestionFallbackLines.
+  private formatQuestionOptionLines(options: QuestionOption[]): string[] {
+    return options.map(
+      (option, index) => `${index + 1}. ${escapeHtml(option.label)} — ${escapeHtml(option.description)}`
+    );
   }
 
   async sendTodosComplete(sessionTitle: string, todos: Array<{ content: string }>): Promise<void> {
