@@ -51,6 +51,18 @@
  *   - `nextCallbackKey` is the SAME instance field used by `sendPermissionRequest` — a
  *     permission send followed by a question send yields sequential keys across both
  *     `pendingPermissions`/`pendingQuestions` Maps, not independently-reset counters.
+ *   - [E1/plan 190] `formatQuestionOptionLines(options: QuestionOption[]): string[]` (new
+ *     private helper) returns one 1-indexed line per option, `` `${i+1}. ${escapeHtml(label)}
+ *     — ${escapeHtml(description)}` `` — label and description are escaped independently
+ *     (never concatenated-then-escaped), literal `" — "` separator, no i18n key. Empty input
+ *     -> empty array. `sendQuestionRequest`'s interactive path (gate branch 3) appends these
+ *     lines to its own `lines` array (after header/question/multiple-hint, before join+send)
+ *     and its `optionButtons` map switches `text: option.label` -> `text: String(index + 1)`;
+ *     `callback_data: q:<key>:<index>` is UNCHANGED (answer resolution still reads
+ *     `pending.options[index].label`, never button text). `buildQuestionFallbackLines` appends
+ *     the same lines per question inside its existing loop, guarded to only run when
+ *     `question.options` is non-empty (no dangling numbered block for an empty-options
+ *     question); numbering restarts at 1 for each question's own option set.
  * @see ../telegram.ts (sendQuestionRequest, PendingQuestion, cleanupPendingQuestions,
  *   PENDING_QUESTION_TTL_MS to add; sendPermissionRequest is the row-grouping/counter
  *   precedent), ../types.ts (QuestionInfo, QuestionOption), ../i18n/ko.ts / ../i18n/en.ts
@@ -100,6 +112,7 @@ interface TelegramBridgeInternals {
   ) => Promise<void>;
   pendingQuestions: Map<number, PendingQuestion>;
   pendingPermissions: Map<number, PendingPermission>;
+  formatQuestionOptionLines: (options: QuestionOption[]) => string[];
 }
 
 // Mirrors the exact `sendError`/`sendSessionIdle` reference pattern (E1/plan 178
@@ -197,6 +210,36 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('TelegramBridge#formatQuestionOptionLines (helper) — isolated', () => {
+  it('returns a 1-indexed "N. <label> — <description>" line per option, in input order', () => {
+    const { internals } = createBridge();
+    const options: QuestionOption[] = [
+      { label: 'Option A', description: 'desc A' },
+      { label: 'Option B', description: 'desc B' },
+      { label: 'Option C', description: 'desc C' },
+    ];
+
+    const result = internals.formatQuestionOptionLines(options);
+
+    expect(result).toEqual(['1. Option A — desc A', '2. Option B — desc B', '3. Option C — desc C']);
+  });
+
+  it('escapes HTML-significant characters in label and description independently (no double-escaping, separator stays literal)', () => {
+    const { internals } = createBridge();
+    const options: QuestionOption[] = [{ label: 'A <b>&</b>', description: 'has & and <tag>' }];
+
+    const result = internals.formatQuestionOptionLines(options);
+
+    expect(result).toEqual(['1. A &lt;b&gt;&amp;&lt;/b&gt; — has &amp; and &lt;tag&gt;']);
+  });
+
+  it('returns an empty array for an empty options list', () => {
+    const { internals } = createBridge();
+
+    expect(internals.formatQuestionOptionLines([])).toEqual([]);
+  });
+});
+
 describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate branch 1)', () => {
   it('sends a message with NO reply_markup key when polling is disabled (default) for a single question', async () => {
     const { internals, apiCallSpy } = createBridge();
@@ -281,6 +324,65 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
     expect(text).toContain('First question text');
     expect(text).toContain('Second Header');
     expect(text).toContain('Second question text');
+  });
+
+  it('renders numbered "N. <label> — <description>" lines per question, restarting at 1 for each question\'s own option set', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'First question text',
+        header: 'First Header',
+        options: [
+          { label: 'FQ Option A', description: 'fq desc A' },
+          { label: 'FQ Option B', description: 'fq desc B' },
+        ],
+      },
+      {
+        question: 'Second question text',
+        header: 'Second Header',
+        options: [{ label: 'SQ Option A', description: 'sq desc A' }],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    const lines = text.split('\n');
+    expect(lines).toContain('1. FQ Option A — fq desc A');
+    expect(lines).toContain('2. FQ Option B — fq desc B');
+    expect(lines).toContain('1. SQ Option A — sq desc A');
+  });
+
+  it('renders no numbered-options block for a question with an empty options array', async () => {
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).not.toMatch(/^\d+\.\s/m);
+  });
+
+  it('escapes HTML-significant characters in numbered option lines within the fallback text', async () => {
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [{ label: 'A <b>&</b>', description: 'has & and <tag>' }],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain('1. A &lt;b&gt;&amp;&lt;/b&gt; — has &amp; and &lt;tag&gt;');
   });
 
   it('bypasses dedup (skipDedup: true) — two identical calls both reach apiCall("sendMessage", ...)', async () => {
@@ -371,6 +473,31 @@ describe('TelegramBridge#sendQuestionRequest — D9 fallback (multiple:true, cus
     const text = payload?.['text'] as string;
     expect(text).toContain(sessionTitleLine('D9 Session'));
   });
+
+  it('renders numbered "N. <label> — <description>" lines in the D9 fallback text (same numbering contract as gate branch 1)', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Pick as many as apply',
+        header: 'Multi pick',
+        options: [
+          { label: 'A', description: 'desc A' },
+          { label: 'B', description: 'desc B' },
+        ],
+        multiple: true,
+        custom: false,
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    const lines = text.split('\n');
+    expect(lines).toContain('1. A — desc A');
+    expect(lines).toContain('2. B — desc B');
+  });
 });
 
 describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3)', () => {
@@ -400,6 +527,77 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
     expect(callbackData).toContain(`q:${key}:1`);
     expect(callbackData).toContain(`q:${key}:2`);
     expect(callbackData).toContain(`q:${key}:reject`);
+  });
+
+  it('sets each option button\'s text to its plain 1-indexed number (not the label); callback_data stays "q:<key>:<index>" (regression guard)', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [
+          { label: 'Option A', description: 'desc A' },
+          { label: 'Option B', description: 'desc B' },
+          { label: 'Option C', description: 'desc C' },
+        ],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const [key] = internals.pendingQuestions.keys();
+    const payload = findSendMessagePayload(apiCallSpy);
+    const buttons = flattenKeyboard(payload);
+    const optionButtonTexts = questions[0]!.options.map(
+      (_, index) => buttons.find((b) => b.callback_data === `q:${key}:${index}`)?.text
+    );
+
+    expect(optionButtonTexts).toEqual(['1', '2', '3']);
+  });
+
+  it('renders numbered "N. <label> — <description>" lines for every option, in order, in the message text', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [
+          { label: 'Option A', description: 'desc A' },
+          { label: 'Option B', description: 'desc B' },
+          { label: 'Option C', description: 'desc C' },
+        ],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    const lines = text.split('\n');
+    const idx1 = lines.indexOf('1. Option A — desc A');
+    expect(idx1).toBeGreaterThanOrEqual(0);
+    expect(lines[idx1 + 1]).toBe('2. Option B — desc B');
+    expect(lines[idx1 + 2]).toBe('3. Option C — desc C');
+  });
+
+  it('escapes HTML-significant characters (`<`, `&`) in numbered option lines independently for label and description', async () => {
+    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [{ label: 'A <b>&</b>', description: 'has & and <tag>' }],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain('1. A &lt;b&gt;&amp;&lt;/b&gt; — has &amp; and &lt;tag&gt;');
   });
 
   it('renders the session title line right after session.waiting.title, independently of the shared fallback helper (gate branch 3 builds its own lines array)', async () => {
