@@ -615,6 +615,9 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
     await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
+    // Sanity: this must actually be the interactive path (keyboard present),
+    // not an accidental fall-through to the fallback rendering.
+    expect(payload).toHaveProperty('reply_markup');
     const text = payload?.['text'] as string;
     const lines = text.split('\n');
     const idx1 = lines.indexOf('1. Option A — desc A');
@@ -637,6 +640,9 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
     await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
+    // Sanity: this must actually be the interactive path (keyboard present),
+    // not an accidental fall-through to the fallback rendering.
+    expect(payload).toHaveProperty('reply_markup');
     const text = payload?.['text'] as string;
     expect(text).toContain('1. A &lt;b&gt;&amp;&lt;/b&gt; — has &amp; and &lt;tag&gt;');
   });
@@ -651,6 +657,9 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
     await internals.sendQuestionRequest('s1', 'Interactive Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
+    // Sanity: this must actually be the interactive path (keyboard present),
+    // not an accidental fall-through to the fallback rendering.
+    expect(payload).toHaveProperty('reply_markup');
     const text = payload?.['text'] as string;
     expect(text).toContain(sessionTitleLine('Interactive Session'));
     const lines = text.split('\n');
@@ -687,6 +696,9 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
 
     const [key] = internals.pendingQuestions.keys();
     const payload = findSendMessagePayload(apiCallSpy);
+    // Sanity: this must actually be the interactive path (keyboard present),
+    // not an accidental fall-through to the fallback rendering.
+    expect(payload).toHaveProperty('reply_markup');
     const buttons = flattenKeyboard(payload);
     expect(buttons.map((b) => b.callback_data)).not.toContain(`q:${key}:custom`);
   });
@@ -751,6 +763,9 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
     await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
 
     const payload = findSendMessagePayload(apiCallSpy);
+    // Sanity: this must actually be the interactive path (keyboard present),
+    // not an accidental fall-through to the fallback rendering.
+    expect(payload).toHaveProperty('reply_markup');
     const text = payload?.['text'] as string;
     expect(text).not.toContain(ko.question.multiple_hint);
   });
@@ -879,6 +894,10 @@ describe('TelegramBridge#sendQuestionRequest — isPollingOwner gate (non-owner 
     // header/question) — without this, the assertions below would pass
     // identically on the un-gated interactive path too.
     expect(payload).not.toHaveProperty('reply_markup');
+    // Sanity: also confirm no pendingQuestions entry was created — the
+    // fallback path must not leave dangling state a non-owner instance can
+    // never resolve.
+    expect(internals.pendingQuestions.size).toBe(0);
     const text = payload?.['text'] as string;
     // Same shared buildQuestionFallbackLines rendering as gate branch 1/2 —
     // header/question text and the numbered option line are present exactly
@@ -939,6 +958,14 @@ describe('TelegramBridge#sendPermissionRequest — isPollingOwner gate (non-owne
     await internals.sendPermissionRequest('s1', 'Permission Session', 'perm1', 'bash', {});
 
     const payload = findSendMessagePayload(apiCallSpy);
+    // Discriminator: this must actually BE the fallback rendering, not just
+    // contain overlapping copy with the interactive path — without this, the
+    // assertion below would pass identically on the un-gated interactive path.
+    expect(payload).not.toHaveProperty('reply_markup');
+    // Sanity: also confirm no pendingPermissions entry was created — the
+    // fallback path must not leave dangling state a non-owner instance can
+    // never resolve.
+    expect(internals.pendingPermissions.size).toBe(0);
     const text = payload?.['text'] as string;
     expect(text).toContain(ko.permission.respond_in_app);
   });
