@@ -64,6 +64,24 @@
  *     the same lines per question inside its existing loop, guarded to only run when
  *     `question.options` is non-empty (no dangling numbered block for an empty-options
  *     question); numbering restarts at 1 for each question's own option set.
+ *   - [E1/plan 191] Interactive-keyboard sends in BOTH functions are additionally gated on
+ *     `this.isPollingOwner` (private instance field, true only after `.start()` wins the
+ *     `acquirePollLock()` race). `sendQuestionRequest`'s gate branch 3 condition becomes
+ *     `questions.length > 1 || !config.polling.enabled || !this.isPollingOwner` — same
+ *     `buildQuestionFallbackLines` fallback, no new branch. `sendPermissionRequest`'s
+ *     interactive/`respond_in_app` `if` condition becomes `config.polling.enabled &&
+ *     this.isPollingOwner` — same existing `else` (`permission.respond_in_app`) branch, no
+ *     new copy. Rationale: each `TelegramBridge` instance (one per OpenCode
+ *     session/subagent) has its own private `pendingQuestions`/`pendingPermissions` Maps,
+ *     but only the poll-lock owner ever receives callback updates — a non-owner sending a
+ *     button creates a click no listener can ever resolve.
+ * @edge-cases (isPollingOwner, plan 191)
+ *   - `config.polling.enabled: true`, `isPollingOwner: false` -> fallback (no `reply_markup`,
+ *     no `pendingQuestions`/`pendingPermissions` entry) for BOTH functions, regardless of
+ *     otherwise-interactive-eligible shape (single question, `custom !== false`, etc.).
+ *   - `config.polling.enabled: true`, `isPollingOwner: true` -> unchanged pre-fix interactive
+ *     behavior for BOTH functions (explicit regression guard, independent of the
+ *     bulk-updated `enablePolling()`-based tests above).
  * @see ../telegram.ts (sendQuestionRequest, PendingQuestion, cleanupPendingQuestions,
  *   PENDING_QUESTION_TTL_MS to add; sendPermissionRequest is the row-grouping/counter
  *   precedent), ../types.ts (QuestionInfo, QuestionOption), ../i18n/ko.ts / ../i18n/en.ts
@@ -114,6 +132,11 @@ interface TelegramBridgeInternals {
   pendingQuestions: Map<number, PendingQuestion>;
   pendingPermissions: Map<number, PendingPermission>;
   formatQuestionOptionLines: (options: QuestionOption[]) => string[];
+  // [E1/plan 191] Settable via the cast-to-internals pattern (same as apiCall/
+  // pendingQuestions/pendingPermissions above) so tests can simulate both the
+  // poll-lock owner and non-owner instance without calling the real .start()
+  // (which would spawn a real lock-file/polling loop).
+  isPollingOwner: boolean;
 }
 
 // Mirrors the exact `sendError`/`sendSessionIdle` reference pattern (E1/plan 178
@@ -154,7 +177,24 @@ function flattenKeyboard(payload: Record<string, unknown> | undefined): InlineKe
   return (replyMarkup?.inline_keyboard ?? []).flat();
 }
 
-function enablePolling(): void {
+// [E1/plan 191] Sets BOTH `config.polling.enabled` AND `internals.isPollingOwner
+// = true` — a real `.start()` call would set both together after winning the
+// poll-lock race, and every pre-existing call site of this helper implicitly
+// assumed "polling enabled" meant "this instance owns the lock" (there was no
+// gate to prove otherwise). Requires `internals` to already exist, so callers
+// must construct the bridge via `createBridge()` BEFORE calling this helper
+// (reordered at every call site below).
+function enablePolling(internals: TelegramBridgeInternals): void {
+  process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'] = 'true';
+  clearConfigCache();
+  internals.isPollingOwner = true;
+}
+
+// [E1/plan 191] Config-only counterpart used by the new non-owner fallback
+// tests: enables `config.polling.enabled` WITHOUT touching `isPollingOwner`,
+// so it stays at its constructor default (`false`) — simulating a "send-only"
+// instance that lost the poll-lock race but still has polling configured on.
+function enablePollingConfigOnly(): void {
   process.env['OPENCODE_TELEGRAM_POLLING_ENABLED'] = 'true';
   clearConfigCache();
 }
@@ -309,8 +349,8 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
   });
 
   it('renders ALL entries for a multi-question case (>1 forces fallback even with polling enabled), not just questions[0]', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       { question: 'First question text', header: 'First Header', options: [] },
       { question: 'Second question text', header: 'Second Header', options: [] },
@@ -328,8 +368,8 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
   });
 
   it('renders numbered "N. <label> — <description>" lines per question, restarting at 1 for each question\'s own option set', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'First question text',
@@ -429,8 +469,8 @@ describe('TelegramBridge#sendQuestionRequest — notify-only fallback (gate bran
 
 describe('TelegramBridge#sendQuestionRequest — D9 fallback (multiple:true, custom:false, gate branch 2)', () => {
   it('has NO keyboard and includes the multiple_custom_unsupported line, even though polling is enabled and length===1', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Pick as many as apply',
@@ -453,8 +493,8 @@ describe('TelegramBridge#sendQuestionRequest — D9 fallback (multiple:true, cus
   });
 
   it('renders the session title line via the same shared buildQuestionFallbackLines helper as gate branch 1', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Pick as many as apply',
@@ -476,8 +516,8 @@ describe('TelegramBridge#sendQuestionRequest — D9 fallback (multiple:true, cus
   });
 
   it('renders numbered "N. <label> — <description>" lines in the D9 fallback text (same numbering contract as gate branch 1)', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Pick as many as apply',
@@ -503,8 +543,8 @@ describe('TelegramBridge#sendQuestionRequest — D9 fallback (multiple:true, cus
 
 describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3)', () => {
   it('renders one button per option (callback_data q:<key>:<index>) and a skip button (q:<key>:reject)', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Which approach?',
@@ -531,8 +571,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('sets each option button\'s text to its plain 1-indexed number (not the label); callback_data stays "q:<key>:<index>" (regression guard)', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Which approach?',
@@ -558,8 +598,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('renders numbered "N. <label> — <description>" lines for every option, in order, in the message text', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Which approach?',
@@ -584,8 +624,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('escapes HTML-significant characters (`<`, `&`) in numbered option lines independently for label and description', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Which approach?',
@@ -602,8 +642,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('renders the session title line right after session.waiting.title, independently of the shared fallback helper (gate branch 3 builds its own lines array)', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
@@ -619,10 +659,10 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('includes the custom-answer button (q:<key>:custom) when custom !== false AND allowedUserId is set', async () => {
-    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'] = '111111';
     clearConfigCache();
-    const { internals, apiCallSpy } = createBridge();
     const questions: QuestionInfo[] = [
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
@@ -636,9 +676,9 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('OMITS the custom-answer button when custom !== false but allowedUserId is NOT set', async () => {
-    enablePolling();
-    // allowedUserId deliberately left unset.
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
+    // allowedUserId deliberately left unset.
     const questions: QuestionInfo[] = [
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
@@ -652,10 +692,10 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('OMITS the custom-answer button when custom === false (non-D9: multiple is not true) even though allowedUserId is set', async () => {
-    enablePolling();
+    const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     process.env['OPENCODE_TELEGRAM_ALLOWED_USER_ID'] = '111111';
     clearConfigCache();
-    const { internals, apiCallSpy } = createBridge();
     const questions: QuestionInfo[] = [
       {
         question: 'Which approach?',
@@ -678,8 +718,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('includes the multiple_hint line when multiple: true and custom: true', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       {
         question: 'Pick as many as apply',
@@ -702,8 +742,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('OMITS the multiple_hint line when multiple is false/undefined', async () => {
-    enablePolling();
     const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
     const questions: QuestionInfo[] = [
       { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
     ];
@@ -716,8 +756,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('adds exactly one pendingQuestions entry with the correct fields after a successful interactive send', async () => {
-    enablePolling();
     const { internals } = createBridge();
+    enablePolling(internals);
     const options: QuestionOption[] = [
       { label: 'A', description: 'desc A' },
       { label: 'B', description: 'desc B' },
@@ -742,8 +782,8 @@ describe('TelegramBridge#sendQuestionRequest — interactive path (gate branch 3
   });
 
   it('shares the same nextCallbackKey counter as pendingPermissions — sequential keys across both Maps, not independently reset', async () => {
-    enablePolling();
     const { internals } = createBridge();
+    enablePolling(internals);
 
     await internals.sendPermissionRequest('s1', 'Permission Session', 'perm1', 'bash', {});
     const [permissionKey] = internals.pendingPermissions.keys();
@@ -782,5 +822,144 @@ describe('TelegramBridge#sendPermissionRequest — session title rendering (E1/p
     const payload = findSendMessagePayload(apiCallSpy);
     const text = payload?.['text'] as string;
     expect(text).toContain(sessionTitleLine('s1'));
+  });
+});
+
+// [E1/plan 191] A `TelegramBridge` instance only owns the poll lock (and thus
+// only ever receives callback updates) when `isPollingOwner` is true. Every
+// OpenCode session/subagent instantiates its own `TelegramBridge`
+// (`index.ts`), but only ONE process wins the `acquirePollLock()` race. If a
+// non-owner ("send-only") instance still sends an interactive keyboard, the
+// resulting button click is delivered to the OWNER's process (the only one
+// polling Telegram) — whose `pendingQuestions`/`pendingPermissions` Map never
+// had that entry, so `handleQuestionCallback`/`handleCallbackQuery` cannot
+// distinguish "never registered here" from genuine TTL expiry and emits the
+// same "expired" toast either way. These tests assert both functions detect
+// `!this.isPollingOwner` and fall back to their EXISTING non-interactive
+// rendering (no new copy, no new branch) instead of building a keyboard no
+// listener can ever resolve.
+describe('TelegramBridge#sendQuestionRequest — isPollingOwner gate (non-owner falls back, plan 191)', () => {
+  it('falls back to the notify-only rendering (NO reply_markup, NO pendingQuestions entry) when config.polling.enabled is true but isPollingOwner is false', async () => {
+    enablePollingConfigOnly();
+    const { internals, apiCallSpy } = createBridge();
+    // Sanity: default constructor value, never forced true by this test —
+    // this is the "lost the poll-lock race" instance.
+    expect(internals.isPollingOwner).toBe(false);
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [
+          { label: 'Option A', description: 'desc A' },
+          { label: 'Option B', description: 'desc B' },
+        ],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    expect(payload).toBeDefined();
+    expect(payload).not.toHaveProperty('reply_markup');
+    expect(internals.pendingQuestions.size).toBe(0);
+  });
+
+  it('renders the same notify-only content (fallback lines) a non-owner would get with polling fully disabled, proving no new rendering branch was introduced', async () => {
+    enablePollingConfigOnly();
+    const { internals, apiCallSpy } = createBridge();
+    const questions: QuestionInfo[] = [
+      { question: 'Which approach?', header: 'Approach', options: [{ label: 'A', description: 'desc A' }] },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    // Discriminator: this must actually BE the fallback rendering, not just
+    // contain overlapping text with the interactive path (both paths render
+    // header/question) — without this, the assertions below would pass
+    // identically on the un-gated interactive path too.
+    expect(payload).not.toHaveProperty('reply_markup');
+    const text = payload?.['text'] as string;
+    // Same shared buildQuestionFallbackLines rendering as gate branch 1/2 —
+    // header/question text and the numbered option line are present exactly
+    // as the notify-only path renders them.
+    expect(text).toContain('Approach');
+    expect(text).toContain('Which approach?');
+    expect(text).toContain('1. A — desc A');
+  });
+});
+
+describe('TelegramBridge#sendQuestionRequest — isPollingOwner gate (owner regression guard, plan 191)', () => {
+  it('still sends the interactive keyboard and creates a pendingQuestions entry when isPollingOwner is true and config.polling.enabled is true (pre-fix behavior unchanged)', async () => {
+    const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
+    const questions: QuestionInfo[] = [
+      {
+        question: 'Which approach?',
+        header: 'Approach',
+        options: [
+          { label: 'Option A', description: 'desc A' },
+          { label: 'Option B', description: 'desc B' },
+        ],
+      },
+    ];
+
+    await internals.sendQuestionRequest('s1', 'Question Session', 'req1', questions);
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    expect(payload).toHaveProperty('reply_markup');
+    const buttons = flattenKeyboard(payload);
+    const [key] = internals.pendingQuestions.keys();
+    expect(buttons.map((b) => b.callback_data)).toContain(`q:${key}:0`);
+    expect(buttons.map((b) => b.callback_data)).toContain(`q:${key}:1`);
+    expect(internals.pendingQuestions.size).toBe(1);
+  });
+});
+
+describe('TelegramBridge#sendPermissionRequest — isPollingOwner gate (non-owner falls back, plan 191)', () => {
+  it('falls back to the respond_in_app rendering (NO reply_markup, NO pendingPermissions entry) when config.polling.enabled is true but isPollingOwner is false', async () => {
+    enablePollingConfigOnly();
+    const { internals, apiCallSpy } = createBridge();
+    // Sanity: default constructor value, never forced true by this test —
+    // this is the "lost the poll-lock race" instance.
+    expect(internals.isPollingOwner).toBe(false);
+
+    await internals.sendPermissionRequest('s1', 'Permission Session', 'perm1', 'bash', {});
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    expect(payload).toBeDefined();
+    expect(payload).not.toHaveProperty('reply_markup');
+    expect(internals.pendingPermissions.size).toBe(0);
+  });
+
+  it('renders the permission.respond_in_app fallback line when non-owner, matching the existing polling-disabled fallback copy exactly', async () => {
+    enablePollingConfigOnly();
+    const { internals, apiCallSpy } = createBridge();
+
+    await internals.sendPermissionRequest('s1', 'Permission Session', 'perm1', 'bash', {});
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    const text = payload?.['text'] as string;
+    expect(text).toContain(ko.permission.respond_in_app);
+  });
+});
+
+describe('TelegramBridge#sendPermissionRequest — isPollingOwner gate (owner regression guard, plan 191)', () => {
+  it('still sends the interactive keyboard (allow/always/reject buttons) and creates a pendingPermissions entry when isPollingOwner is true and config.polling.enabled is true (pre-fix behavior unchanged)', async () => {
+    const { internals, apiCallSpy } = createBridge();
+    enablePolling(internals);
+
+    await internals.sendPermissionRequest('s1', 'Permission Session', 'perm1', 'bash', {});
+
+    const payload = findSendMessagePayload(apiCallSpy);
+    expect(payload).toHaveProperty('reply_markup');
+    const buttons = flattenKeyboard(payload);
+    const [key] = internals.pendingPermissions.keys();
+    expect(buttons.map((b) => b.callback_data)).toEqual([
+      `p:${key}:once`,
+      `p:${key}:always`,
+      `p:${key}:reject`,
+    ]);
+    expect(internals.pendingPermissions.size).toBe(1);
   });
 });
