@@ -634,7 +634,11 @@ export class TelegramBridge {
       lines.push(`  <code>${escapeHtml(String(metadata['path']))}</code>`);
     }
 
-    if (config.polling.enabled) {
+    // [E1/plan 191] Only the poll-lock owner ever receives callback updates —
+    // a non-owner instance sending an interactive keyboard would create a
+    // button click no listener can ever resolve. Fall back to the existing
+    // `permission.respond_in_app` copy instead of a new branch.
+    if (config.polling.enabled && this.isPollingOwner) {
       this.cleanupPendingPermissions();
       const key = this.nextCallbackKey++;
       this.pendingPermissions.set(key, { sessionID, permissionID, createdAt: Date.now() });
@@ -664,10 +668,12 @@ export class TelegramBridge {
     const config = getConfig();
     const lang = config.language;
 
-    // Gate branch 1: >1 questions, or polling disabled — no interactive
-    // path is possible (no listener to receive the button click), so fall
-    // back to the notify-only rendering unconditionally.
-    if (questions.length > 1 || !config.polling.enabled) {
+    // Gate branch 1: >1 questions, polling disabled, or this instance isn't
+    // the poll-lock owner — no interactive path is possible (no listener to
+    // receive the button click), so fall back to the notify-only rendering
+    // unconditionally. [E1/plan 191] `!this.isPollingOwner` added: only the
+    // poll-lock owner ever receives callback updates.
+    if (questions.length > 1 || !config.polling.enabled || !this.isPollingOwner) {
       const lines = this.buildQuestionFallbackLines(questions, sessionTitle);
       await this.sendMessage(lines.join('\n'), undefined, true);
       return;
