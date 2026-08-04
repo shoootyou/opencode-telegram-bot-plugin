@@ -6,11 +6,15 @@ import type { TelegramConfig, PermissionCallbackHandler, QuestionCallbackHandler
 import { t } from './i18n/index.js';
 import { getConfig } from './config.js';
 import { checkAndStore } from './dedup.js';
-import { isProcessRunning } from './process-utils.js';
 
 const LOCK_PATH = path.join(os.tmpdir(), 'opencode-telegram-bot.lock');
 const MAX_BACKOFF_MS = 60_000;
 const INITIAL_BACKOFF_MS = 5_000;
+// Worst-case single pollLoop iteration gap without a heartbeat touch: 35s
+// getUpdates request timeout (30s Telegram long-poll `timeout` + network
+// slack) + 60s MAX_BACKOFF_MS = 95s worst case; 150_000ms gives ~1.58x
+// margin (plan README D4, .yui-soul/plans/wip/192-telegram-poll-lock-heartbeat).
+const POLL_LOCK_STALE_MS = 150_000;
 const PENDING_PERMISSION_TTL_MS = 30 * 60 * 1000;
 const PENDING_QUESTION_TTL_MS = 30 * 60 * 1000;
 
@@ -127,11 +131,17 @@ export class TelegramBridge {
       this.lockFd = fd;
       return true;
     } catch {
-      // File exists — check if owning process is still alive
+      // File exists — check heartbeat age (mtime), not PID liveness. Every
+      // in-process TelegramBridge instance shares the same host PID for the
+      // container's whole lifetime, so PID-liveness alone can never observe
+      // "the owner died" for this lock. Mirrors dedup.ts's
+      // tryReclaimStaleLock: the staleness probe (fs.statSync) runs
+      // strictly before any destructive unlink, and the unlink only fires
+      // when the probe itself reports staleness — never reordered, never
+      // fired unconditionally.
       try {
-        const content = fs.readFileSync(LOCK_PATH, 'utf-8').trim();
-        const pid = parseInt(content, 10);
-        if (pid && !isProcessRunning(pid)) {
+        const stat = fs.statSync(LOCK_PATH);
+        if (Date.now() - stat.mtimeMs > POLL_LOCK_STALE_MS) {
           // Stale lock — remove and retry once
           fs.unlinkSync(LOCK_PATH);
           try {
@@ -166,6 +176,19 @@ export class TelegramBridge {
     this.isPollingOwner = false;
   }
 
+  // Heartbeat: touches LOCK_PATH's mtime so a live owner's lock is never
+  // falsely reclaimed by another instance racing acquirePollLock's
+  // staleness check. mtime-only (fs.utimesSync) — lock file content stays
+  // exactly the PID as plain text, no format change (plan README D5).
+  private touchPollLock(): void {
+    try {
+      const now = new Date();
+      fs.utimesSync(LOCK_PATH, now, now);
+    } catch {
+      // Lock file may have been removed already — nothing to heartbeat
+    }
+  }
+
   private async pollLoop(): Promise<void> {
     let backoff = INITIAL_BACKOFF_MS;
     
@@ -197,6 +220,12 @@ export class TelegramBridge {
             await this.handleTextMessage(update);
           }
         }
+
+        // Heartbeat: pollLoop is only ever invoked by the instance that won
+        // acquirePollLock (see start()) — touch the lock's mtime once per
+        // completed iteration so other instances' staleness probes never
+        // mistake this live owner for a dead one.
+        this.touchPollLock();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('409') || msg.toLowerCase().includes('conflict')) {
