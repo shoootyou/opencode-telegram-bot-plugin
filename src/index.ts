@@ -1,3 +1,4 @@
+import type { Hooks } from '@opencode-ai/plugin';
 import { TelegramBridge } from './telegram.js';
 import { EventRouter } from './router.js';
 import { replyQuestion, rejectQuestion } from './question-client.js';
@@ -13,9 +14,10 @@ interface PluginContext {
   directory: string;
 }
 
-interface PluginResult {
-  event?: (params: { event: { type: string; properties: Record<string, unknown> } }) => Promise<void>;
-}
+// Checked against the real SDK's Hooks shape (event/dispose) rather than an
+// independently hand-rolled interface, so this stays in sync with
+// @opencode-ai/plugin's actual contract.
+type PluginResult = Pick<Hooks, 'event' | 'dispose'>;
 
 const OpencodeTelegram = async (ctx: PluginContext): Promise<PluginResult> => {
   const botToken = process.env['OPENCODE_TELEGRAM_BOT_TOKEN'];
@@ -80,6 +82,13 @@ const OpencodeTelegram = async (ctx: PluginContext): Promise<PluginResult> => {
           err instanceof Error ? err.message : err
         );
       });
+    },
+    // telegram.stop() is synchronous; wrapped here to satisfy Hooks'
+    // `dispose?: () => Promise<void>` signature. Releases this instance's
+    // poll lock (if held) via TelegramBridge#stop -> #releasePollLock, which
+    // already no-ops safely when this instance isn't the current owner.
+    async dispose() {
+      telegram.stop();
     },
   };
 };
