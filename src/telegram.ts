@@ -6,6 +6,7 @@ import type { TelegramConfig, PermissionCallbackHandler, QuestionCallbackHandler
 import { t } from './i18n/index.js';
 import { getConfig } from './config.js';
 import { checkAndStore } from './dedup.js';
+import { isProcessRunning } from './process-utils.js';
 
 const LOCK_PATH = path.join(os.tmpdir(), 'opencode-telegram-bot.lock');
 const MAX_BACKOFF_MS = 60_000;
@@ -131,17 +132,26 @@ export class TelegramBridge {
       this.lockFd = fd;
       return true;
     } catch {
-      // File exists — check heartbeat age (mtime), not PID liveness. Every
-      // in-process TelegramBridge instance shares the same host PID for the
-      // container's whole lifetime, so PID-liveness alone can never observe
-      // "the owner died" for this lock. Mirrors dedup.ts's
-      // tryReclaimStaleLock: the staleness probe (fs.statSync) runs
-      // strictly before any destructive unlink, and the unlink only fires
-      // when the probe itself reports staleness — never reordered, never
-      // fired unconditionally.
+      // File exists — reclaim if EITHER the recorded PID is dead (original
+      // fast path, kept additive — audit round 1 HIGH finding: this was
+      // wrongly dropped instead of kept alongside the new mtime check) OR
+      // the heartbeat age (mtime) exceeds POLL_LOCK_STALE_MS. The mtime
+      // check exists because every in-process TelegramBridge instance
+      // shares the same host PID for the container's whole lifetime, so
+      // PID-liveness alone can never observe "the owner died" for this
+      // lock — but a genuinely dead PID (e.g. a crashed separate process)
+      // should still be reclaimed immediately without waiting out the TTL.
+      // Mirrors dedup.ts's tryReclaimStaleLock: the staleness probes
+      // (fs.readFileSync/fs.statSync) run strictly before any destructive
+      // unlink, and the unlink only fires when a probe itself reports
+      // staleness — never reordered, never fired unconditionally.
       try {
+        const content = fs.readFileSync(LOCK_PATH, 'utf-8').trim();
+        const pid = parseInt(content, 10);
         const stat = fs.statSync(LOCK_PATH);
-        if (Date.now() - stat.mtimeMs > POLL_LOCK_STALE_MS) {
+        const pidDead = pid !== 0 && !Number.isNaN(pid) && !isProcessRunning(pid);
+        const mtimeStale = Date.now() - stat.mtimeMs > POLL_LOCK_STALE_MS;
+        if (pidDead || mtimeStale) {
           // Stale lock — remove and retry once
           fs.unlinkSync(LOCK_PATH);
           try {
@@ -193,6 +203,17 @@ export class TelegramBridge {
     let backoff = INITIAL_BACKOFF_MS;
     
     while (this.polling) {
+      // Heartbeat: pollLoop is only ever invoked by the instance that won
+      // acquirePollLock (see start()) — touch the lock's mtime once per
+      // loop iteration, unconditionally (success or error), so other
+      // instances' staleness probes never mistake this live owner for a
+      // dead one. Must sit here, before the try block, not only on the
+      // success path — a live owner stuck in a run of consecutive failed
+      // iterations must keep refreshing its heartbeat, or another
+      // instance's staleness probe can legitimately reclaim its lock out
+      // from under it (audit round 1, CRITICAL).
+      this.touchPollLock();
+
       try {
         // D10 fail-closed gate: 'message' updates (the free-text answer
         // channel) are only requested from Telegram when an allowlist is
@@ -220,12 +241,6 @@ export class TelegramBridge {
             await this.handleTextMessage(update);
           }
         }
-
-        // Heartbeat: pollLoop is only ever invoked by the instance that won
-        // acquirePollLock (see start()) — touch the lock's mtime once per
-        // completed iteration so other instances' staleness probes never
-        // mistake this live owner for a dead one.
-        this.touchPollLock();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('409') || msg.toLowerCase().includes('conflict')) {
